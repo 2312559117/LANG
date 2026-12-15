@@ -25,7 +25,7 @@ class PauseAwareCancel:
 
 def computed_mask(result):
     """Return an independent mask; legacy complete results measured every slot."""
-    if result.performance.get("complete", True):
+    if result.performance.get("complete", True) and "computed_frames" not in result.performance:
         return np.ones(result.count, dtype=bool)
     values = result.performance.get("computed_frames")
     if (not isinstance(values, list) or len(values) != result.count
@@ -36,6 +36,21 @@ def computed_mask(result):
 
 def is_complete(result):
     return result is not None and result.performance.get("complete", True) is True
+
+
+def requested_frame_count(result):
+    sections = result.performance.get('tracking_sections', [])
+    return sum(max(0, min(result.end, s['end'])-max(result.start, s['start'])+1) for s in sections) if sections else result.count
+
+
+def frame_is_computed(result, index):
+    """Check one frame without rebuilding a video-length mask on every preview."""
+    if not 0 <= index < result.count:
+        return False
+    values = result.performance.get('computed_frames')
+    if values is None:
+        return result.performance.get('complete', True) is True
+    return isinstance(values, list) and len(values) == result.count and values[index] is True
 
 
 def can_resume_without_edit(context):
@@ -65,7 +80,7 @@ class TrackingPaused(Exception):
         self.metadata = dict(metadata or result.performance.get("tracking_pause", {}))
         self.done_count = int(computed_mask(result).sum())
         label = "跟踪丢失，等待手动修正" if reason == "lost" else "疑似漂移，等待人工复核" if reason=='review' else "已暂停跟踪"
-        super().__init__(f"第 {self.frame + 1} 帧 · {label} · 已测量 {self.done_count}/{result.count} 帧")
+        super().__init__(f"第 {self.frame + 1} 帧 · {label} · 已测量 {self.done_count}/{requested_frame_count(result)} 帧")
 
     def __reduce__(self):
         return (type(self), (self.result, self.frame, self.direction, self.reason,

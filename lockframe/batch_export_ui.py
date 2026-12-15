@@ -33,7 +33,8 @@ class ExportQueueDialog(QDialog):
                 cell.setToolTip(task.destination if col == 2 else text)
                 self.table.setItem(row, col, cell)
         layout.addWidget(self.table)
-        self.summary = QLabel("等待开始")
+        skipped = sum(bool(task.reason) for task in tasks)
+        self.summary = QLabel(f"准备导出 {len(tasks) - skipped} 条 · 跳过 {skipped} 条，请查看原因")
         layout.addWidget(self.summary)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
@@ -129,4 +130,6 @@ def open_export_queue(window, selected=True):
         return
     window.preferences.setValue("export_folder", directory)
     window.export_queue = ExportQueueDialog(tasks, directory, window)
+    window._proxy_warmup.interrupt()
+    window.export_queue.worker.finished.connect(window._proxy_warmup.schedule)
     window.export_queue.start()

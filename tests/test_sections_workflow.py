@@ -59,8 +59,8 @@ def test_io_drafts_overlap_and_missing_seed_do_not_start_job(window, source, mon
     assert window.tracking_sections==old
     calls=[];monkeypatch.setattr(window,'_job',lambda *a,**k:calls.append(k))
     window._start_tracking()
-    assert not calls
-    assert '覆盖' in dialog.status.text()
+    assert len(calls)==1  # A gap after this section is intentionally skipped.
+    calls.clear()
     window._seek(12);dialog.mark_in();window._seek(35);dialog.mark_out()
     window._start_tracking()
     assert not calls and '尚未设置' in dialog.status.text()
@@ -72,7 +72,7 @@ def test_sequence_persists_drafts_and_legacy_defaults(source,tmp_path):
     target=tmp_path/'分段.locksequence';save_sequence(target,[clip])
     restored=read_sequence(target)[0]
     assert restored.section_tracking and restored.tracking_sections==clip.tracking_sections
-    assert not restored.ready
+    assert not restored.ready  # No per-section targets were provided.
     raw=json.loads(target.read_text(encoding='utf-8'))
     raw['clips'][0].pop('section_tracking');raw['clips'][0].pop('tracking_sections')
     target.write_text(json.dumps(raw),encoding='utf-8')

@@ -29,6 +29,7 @@ from .reference_tracking import (
     fit_similarity,
     flow_profile,
     guard_similarity_scale,
+    mstp_v2_center_correction,
     mstp_v2_crop,
     mstp_v2_features,
     mstp_v2_follow,
@@ -187,7 +188,16 @@ class FeatureTracker:
         box, points, confidence, state = mstp_v2_follow(
             self._motion_previous, motion_gray, self._motion_box,
             self._motion_points, self._motion_reference, self._motion_adaptive)
-        if state != "held":
+        correction = (mstp_v2_center_correction(motion_gray, box, self._motion_reference)
+                      if state != "held" else None)
+        if correction is not None:
+            box, confidence = correction
+            state = "reacquired"
+            # Start from the independently located target, dropping the
+            # peripheral flow bank that pulled the candidate off center.
+            core = np.r_[box[:2] + box[2:] / 4, box[2:] / 2]
+            points = mstp_v2_features(motion_gray, core)
+        elif state != "held":
             before = mstp_v2_crop(self._motion_previous, self._motion_box)
             after = mstp_v2_crop(motion_gray, box)
             if after.shape != before.shape:
@@ -646,7 +656,7 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
     if not 0 <= start <= end < info.frames:
         raise ValueError("请设置有效的处理区间")
     from .tracking_sections import normalize_sections, section_anchors, section_walks
-    tracking_sections = normalize_sections(tracking_sections, start, end)
+    tracking_sections = normalize_sections(tracking_sections, start, end, require_coverage=False)
     groups = section_anchors(tracking_sections, anchors, start, end)
     active = [frame for section, seeds in groups for frame in seeds]
     preparation_paused = False
@@ -671,6 +681,10 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
             # manual observations using the ordinary proxy, then suspend below;
             # no precision matching runs while the pause remains requested.
     n = end - start + 1
+    requested = np.zeros(n, dtype=bool) if tracking_sections else np.ones(n, dtype=bool)
+    for section in tracking_sections:
+        requested[section['start'] - start:section['end'] - start + 1] = True
+    requested_count = int(requested.sum())
     positions = np.zeros((n, 2), dtype=np.float64)
     boxes = np.zeros((n, 4), dtype=np.float64)
     confidence = np.zeros(n, dtype=np.float64)
@@ -712,9 +726,9 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
     completed = 0
     last_update = 0.0
     preview_identity = source_identity(info) if on_frame is not None else None
-    # Masked neighborhood/normalization evidence changed; do not reuse an old
-    # ellipse/circle working bank. Rectangular results retain their revision.
-    reference_revision = 5 if mstrack_v2 else (4 if shape != "rectangle" else 3)
+    # The v2 path can now correct the candidate and replace its flow bank.
+    # Keep the existing revisions for the other tracking paths.
+    reference_revision = 6 if mstrack_v2 else (4 if shape != "rectangle" else 3)
     continuation_signature = {
         "source_identity": source_identity(info), "range": (start, end), "mode": mode,
         "anchors": {frame: tuple(anchors[frame]) for frame in active},
@@ -767,7 +781,7 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
         resume = None
     recompute = np.zeros(n, dtype=bool)
     if not reusable:
-        recompute[:] = True
+        recompute[:] = requested
     else:
         previous_anchors = previous.anchors or {}
         # Each walk starts from an independent manual reference. Compare its
@@ -811,7 +825,7 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
                     recompute[frame - start] = True
     if reusable:
         for index in range(n):
-            if not recompute[index]:
+            if requested[index] and not recompute[index]:
                 positions[index] = previous.positions[index]
                 boxes[index] = previous.boxes[index]
                 confidence[index] = previous.confidence[index]
@@ -820,13 +834,13 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
                     homographies[index] = previous.homographies[index]
                 if grids is not None:
                     grids[index] = previous.confidence_grids[index]
-        completed = int(np.count_nonzero(~recompute))
-    computed = ~recompute.copy()
+        completed = int(np.count_nonzero(requested & ~recompute))
+    computed = requested & ~recompute
     from .drift_review import review_ranges,retained_ranges,merge_range
     drift_ranges=[];early_ranges=[]
     if reusable:
-        drift_ranges=retained_ranges(previous.performance.get('suspected_drift_ranges',[]),~recompute,start,end)
-        early_ranges=retained_ranges(previous.performance.get('early_warning_ranges',[]),~recompute,start,end)
+        drift_ranges=retained_ranges(previous.performance.get('suspected_drift_ranges',[]),requested & ~recompute,start,end)
+        early_ranges=retained_ranges(previous.performance.get('early_warning_ranges',[]),requested & ~recompute,start,end)
     review_runtime=None;review_state_restores=review_state_rebuilds=0
     resume_data = None
     saved_chunks = resumed_frames = 0
@@ -870,10 +884,10 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
             values, tracker_meta = tracker_snapshot(tracker)
             arrays.update(values)
         save_checkpoint(checkpoint_file, key, arrays, {
-            "walk": len(walk_list) if computed.all() and tracker is None else walk_index,
+            "walk": len(walk_list) if np.all(computed[requested]) and tracker is None else walk_index,
             "last_frame": last_frame, "tracker": tracker_meta,
             "fast_frames": fast_frames, "full_frames": full_frames,
-            "adaptation_updates": adaptation_updates, "complete": bool(computed.all()),
+            "adaptation_updates": adaptation_updates, "complete": bool(np.all(computed[requested])),
             "replenishment_events": replenishment_events,
             "quality_rejections": quality_rejections, "scale_guards": scale_guards,
             "pause": pause,"suspected_drift_ranges":drift_ranges,"early_warning_ranges":early_ranges,
@@ -888,7 +902,7 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
         result_homographies = None if homographies is None else homographies.copy()
         for index in np.flatnonzero(~computed):
             frame = index + start
-            seeds = next(seeds for section, seeds in groups if section["start"] <= frame <= section["end"])
+            seeds = next((seeds for section, seeds in groups if section["start"] <= frame <= section["end"]), active)
             nearest = min(seeds, key=lambda seed: abs(seed - frame))
             box = np.asarray(anchors[nearest], dtype=np.float64)
             result_boxes[index] = box
@@ -924,26 +938,28 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
                               "fast_frames": fast_frames + getattr(current_tracker, "fast_frames", 0),
                               "full_frames": full_frames + getattr(current_tracker, "full_frames", 0),
                               "resumed_frames": resumed_frames, "checkpoint_writes": saved_chunks,
-                              "reused_frames": int(np.count_nonzero(~recompute)),
+                              "reused_frames": int(np.count_nonzero(requested & ~recompute)),
                               "segmented_tracking": segmented_tracking, "segment_frames": segment_frames,
                               "confidence_mesh": confidence_mesh, "complete": bool(complete)}
         if tracking_sections:
             result.performance["tracking_sections"] = [dict(section) for section in tracking_sections]
+        if not requested.all():
+            result.performance["sparse_sections"] = True
         if drift_review!='off':
             result.performance['drift_review']=drift_review
             result.performance['drift_review_revision']=REVIEW_REVISION
             result.performance['suspected_drift_ranges']=[dict(item) for item in drift_ranges]
             result.performance['early_warning_ranges']=[dict(item) for item in early_ranges]
             result.performance.update(review_state_restores=review_state_restores,review_state_rebuilds=review_state_rebuilds)
-        if not complete:
+        if not complete or not requested.all():
             result.performance["computed_frames"] = computed.tolist()
         return result
 
     def suspend(frame_index, direction, walk_index, reason="manual", tracker=None, last_frame=None,
                 stage="计算", fraction=None):
-        phase_fraction = completed / n if fraction is None else float(fraction)
+        phase_fraction = completed / requested_count if fraction is None else float(fraction)
         metadata = {"frame": int(frame_index), "direction": int(direction), "walk": int(walk_index),
-                    "reason": reason, "done_count": int(computed.sum()), "total": n,
+                    "reason": reason, "done_count": int(computed.sum()), "total": requested_count,
                     "stage": stage, "phase_fraction": phase_fraction}
         persist(walk_index, last_frame, tracker, metadata)
         continuation = None
@@ -959,7 +975,7 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
         if progress:
             label = "跟踪丢失，等待手动修正" if reason == "lost" else "疑似漂移，等待人工复核" if reason=='review' else "已暂停，保留已测轨迹"
             phase_progress(progress, stage, phase_fraction, f"第 {frame_index + 1} 帧 · {label}")
-        log.info("跟踪暂停 原因=%s 帧=%d 方向=%d 已测量=%d/%d", reason, frame_index, direction, completed, n)
+        log.info("跟踪暂停 原因=%s 帧=%d 方向=%d 已测量=%d/%d", reason, frame_index, direction, completed, requested_count)
         raise TrackingPaused(result, frame_index, direction, reason, continuation, metadata)
 
     def store(frame_index, box, score, state, homography=None, measured_center=None, grid=None,*,notify=True):
@@ -999,16 +1015,16 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
                       "confidence": float(score), "state": state,
                       "homography": None if homographies is None else homographies[index].tolist(),
                       "grid": None if grids is None else grids[index].tolist(),
-                      "completed": int(completed), "total": n,
+                      "completed": int(completed), "total": requested_count,
                       **({'drift_warning':dict(warning)} if warning is not None else {})})
         now = time.monotonic()
-        if progress and not preparation_paused and (now - last_update > 0.08 or completed == n):
+        if progress and not preparation_paused and (now - last_update > 0.08 or completed == requested_count):
             elapsed = max(.001, time.perf_counter() - started)
             speed = completed / elapsed
-            remaining = max(0, n - completed) / speed
+            remaining = max(0, requested_count - completed) / speed
             label = {"manual": "关键帧", "tracked": "跟踪", "recovered": "重新匹配", "lost": "待修正"}.get(state, state)
             if warning is not None:label='跟偏预警 · '+warning['reason']
-            phase_progress(progress, "计算", completed / n,
+            phase_progress(progress, "计算", completed / requested_count,
                            f"第 {frame_index + 1} 帧 · {label} · {speed:.1f} 帧/秒 · 约剩 {remaining:.0f} 秒")
             last_update = now
 
@@ -1118,7 +1134,8 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
             if resume_data is not None:
                 values, meta = resume_data
                 valid = 0 <= meta.get("walk", -1) <= len(walk_list)
-                valid &= meta.get("walk") != len(walk_list) or bool(values["computed"].all())
+                valid &= not np.any(values["computed"] & ~requested)
+                valid &= meta.get("walk") != len(walk_list) or bool(values["computed"][requested].all())
                 if meta.get("tracker") and valid:
                     seed, destination, direction = walk_list[meta["walk"]] if meta["walk"] < len(walk_list) else (0, 0, 0)
                     last_frame = meta.get("last_frame", -1)
@@ -1188,7 +1205,7 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
                 continue
             if interval and (resume_data is not None or any(recompute[frame - start] for frame in interval)):
                 walk(seed, destination, direction, walk_index)
-        if not computed.all():
+        if not computed[requested].all():
             raise ValueError("跟踪仍含未计算帧，不能提交为完整结果")
         phase_progress(progress, "计算", 1., "逐帧匹配完成")
         result = build_result(True)
@@ -1217,8 +1234,8 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
         result.performance["checkpoint_writes"] = saved_chunks
         phase_progress(progress, "缓存", 1., "续跑缓存已保存" if segmented_tracking else "结果已就绪")
         lost = result.lost_frames
-        log.info("跟踪完成 模式=%s 总帧=%d 有效=%d 跟丢=%d%s",
-                 mode, n, n - len(lost), len(lost),
+        log.info("跟踪完成 模式=%s 选中帧=%d 有效=%d 跟丢=%d%s",
+                 mode, requested_count, requested_count - len(lost), len(lost),
                  " 跟丢帧=" + str(lost) if lost else "")
         return result
     finally:

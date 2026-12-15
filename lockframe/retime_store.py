@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from pathlib import Path
 import subprocess
+from .video_pipe import open_raw_process
 import time
 import numpy as np
 from .media import check_cancel,find_tool,NO_WINDOW
@@ -29,7 +30,7 @@ class StreamingFrameStore:
         self.process=None;self.guard=None
         try:
             check_cancel(cancel)
-            self.process=subprocess.Popen([find_tool('ffmpeg'),'-v','error','-nostdin','-i',info.path,
+            self.process=open_raw_process([find_tool('ffmpeg'),'-v','error','-nostdin','-i',info.path,
                 '-map','0:v:0','-an','-sn','-dn','-vf',vf,'-frames:v',str(self.last_requested-first+1),
                 '-pix_fmt',self.format.canonical_name,'-f','rawvideo','pipe:1'],
                 stdout=subprocess.PIPE,stderr=self.log,stdin=subprocess.DEVNULL,creationflags=NO_WINDOW)

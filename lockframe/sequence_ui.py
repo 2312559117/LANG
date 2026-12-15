@@ -1,6 +1,7 @@
 """Clip list, selection, ordering and queue controls for the desktop workspace."""
 from dataclasses import replace
 from pathlib import Path
+import time
 
 from PySide6.QtCore import Qt, QTimer, QPoint, QItemSelectionModel, QSignalBlocker, QSize
 from PySide6.QtWidgets import (QAbstractItemView, QListWidget, QListWidgetItem, QPushButton,
@@ -20,9 +21,12 @@ class SequenceMixin:
         self.active_clip_id = None
         self.sequence_path = None
         self._switching_clip = False
+        self._clip_preview_target = None
         self._sequence_changed = False
         from .thumbnail_queue import ThumbnailQueue
         self._thumbnails = ThumbnailQueue(self)
+        from .proxy_warmup import ProxyWarmup
+        self._proxy_warmup = ProxyWarmup(self)
         self._thumbnails.ready.connect(self._thumbnail_ready)
         self._thumbnail_list_refreshing = False
         self._thumbnail_items = {}
@@ -141,6 +145,8 @@ class SequenceMixin:
         if grid:self.clip_list.update_grid()
         else:self.clip_list.setGridSize(QSize())
         self.clip_list.setUniformItemSizes(True)
+        if hasattr(self, 'asset_view_buttons'):
+            for value,button in self.asset_view_buttons.items():button.setChecked(value==mode)
         for value, action in self.clip_view_actions.items():action.setChecked(value == mode)
         if hasattr(self, 'materials_sidebar'):
             self.materials_sidebar.setMaximumWidth(900 if grid else 360)
@@ -210,7 +216,22 @@ class SequenceMixin:
         self._refresh_sequence()
 
     def _selected_clip_ids(self):
-        return {item.data(Qt.ItemDataRole.UserRole) for item in self.clip_list.selectedItems()}
+        return {item.data(Qt.ItemDataRole.UserRole) for item in self.clip_list.selectedItems() if not item.isHidden()}
+
+    def _select_visible_clips(self):
+        blocker=QSignalBlocker(self.clip_list)
+        self.clip_list.clearSelection()
+        for index in range(self.clip_list.count()):
+            item=self.clip_list.item(index)
+            if not item.isHidden():item.setSelected(True)
+        del blocker
+        self._update_asset_count()
+
+    def _update_asset_count(self):
+        if not hasattr(self,'asset_count'):return
+        visible=sum(not self.clip_list.item(i).isHidden() for i in range(self.clip_list.count()))
+        self.asset_count.setText(f'显示 {visible}/{len(self.clips)} · 已选 {len(self._selected_clip_ids())}')
+        self.asset_select_visible.setEnabled(visible>0 and not self.busy)
 
     def _refresh_sequence(self, selected=None):
         if not hasattr(self, "clip_list"):
@@ -218,6 +239,36 @@ class SequenceMixin:
         selected = self._selected_clip_ids() if selected is None else selected
         if hasattr(self, "reference_sidebar") and not getattr(self, '_three_column_workspace', False):
             self.clip_list.setFixedHeight(68 * max(1, min(3, len(self.clips))) + 4)
+        existing = [self.clip_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.clip_list.count())]
+        if existing == [clip.id for clip in self.clips]:
+            # Updating metadata in place preserves the current item, scroll and
+            # selection instead of destroying every widget on each clip switch.
+            self._thumbnail_list_refreshing = True
+            blocker = QSignalBlocker(self.clip_list)
+            for index,clip in enumerate(self.clips,1):
+                item=self.clip_list.item(index-1)
+                old=dict(item.data(Qt.ItemDataRole.UserRole+1) or {})
+                key=self._thumbnails.key(clip);keep=old.get('thumbnail_key')==key
+                state=clip.summary;name=Path(clip.info.path).name
+                data={**old,'name':name,'state':state,'width':clip.info.width,'height':clip.info.height,
+                      'duration':clip.info.duration,'order':index,'active':clip.id==self.active_clip_id,
+                      'thumbnail_key':key,'thumbnail':old.get('thumbnail') if keep else None,
+                      'thumbnail_state':old.get('thumbnail_state','loading') if keep else 'loading',
+                      'thumbnail_error':old.get('thumbnail_error','') if keep else ''}
+                text=f"{'当前 · ' if clip.id==self.active_clip_id else ''}{index:02d}  {name}\n{state}"
+                if item.text()!=text:item.setText(text)
+                if any(old.get(field)!=data.get(field) for field in ('name','state','width','height','duration','order','active','thumbnail_key','thumbnail_state','thumbnail_error')):
+                    item.setData(Qt.ItemDataRole.UserRole+1,data)
+                    item.setToolTip(clip.info.path+'\n'+state+('\n预览图：'+data['thumbnail_error'] if data['thumbnail_error'] else ''))
+                item.setSelected(clip.id in selected)
+            del blocker
+            self._thumbnail_list_refreshing = False
+            self._thumbnails.sync(self.clips)
+            if hasattr(self, '_ad_filter_mode'):
+                from .ad_workspace import _filter_clips
+                _filter_clips(self, self._ad_filter_mode)
+            self._refresh_visible_thumbnails()
+            return
         previous = {self.clip_list.item(i).data(Qt.ItemDataRole.UserRole):
                     self.clip_list.item(i).data(Qt.ItemDataRole.UserRole + 1) or {}
                     for i in range(self.clip_list.count())}
@@ -267,7 +318,34 @@ class SequenceMixin:
                for i in range(self.clip_list.count())
                if not self.clip_list.item(i).isHidden() and
                self.clip_list.visualItemRect(self.clip_list.item(i)).intersects(viewport)}
-        self._thumbnails.recheck([clip for clip in self.clips if clip.id in ids])
+        displayed = {key for key in ids if key in self._thumbnail_items and
+                     (self._thumbnail_items[key].data(Qt.ItemDataRole.UserRole + 1) or {}).get("thumbnail_state") == "ready"}
+        self._thumbnails.recheck([clip for clip in self.clips if clip.id in ids], changes_only=displayed)
+
+    def _refresh_clip_row(self, clip_id):
+        """Update one queue result without rebuilding hundreds of list items."""
+        clip = self._clip(clip_id)
+        item = getattr(self, '_thumbnail_items', {}).get(clip_id)
+        if clip is None or item is None:
+            self._refresh_sequence()
+            return
+        index = next((i for i, value in enumerate(self.clips, 1) if value.id == clip_id), None)
+        if index is None:
+            return
+        state = clip.summary
+        prefix = '当前 · ' if clip_id == self.active_clip_id else ''
+        item.setText(f'{prefix}{index:02d}  {Path(clip.info.path).name}\n{state}')
+        data = dict(item.data(Qt.ItemDataRole.UserRole + 1) or {})
+        data.update(state=state, active=clip_id == self.active_clip_id, order=index)
+        item.setData(Qt.ItemDataRole.UserRole + 1, data)
+        item.setToolTip(clip.info.path + '\n' + state +
+                        ('\n预览图：' + data['thumbnail_error'] if data.get('thumbnail_error') else ''))
+        mode = getattr(self, '_ad_filter_mode', 'all')
+        from .ad_workspace import _clip_matches_filter
+        hidden = not _clip_matches_filter(self,clip,mode)
+        if hidden and item.isSelected():item.setSelected(False)
+        item.setHidden(hidden)
+        self._update_asset_count()
 
     def _thumbnail_ready(self, clip_id, key, jpeg, error):
         clip = self._clip(clip_id)
@@ -286,7 +364,8 @@ class SequenceMixin:
     def _sync_sequence_ui(self):
         idle = not self.busy
         self._thumbnails.set_paused(not idle or self.timer.isActive())
-        self.clip_list.setEnabled(bool(self.clips))
+        self._update_asset_count()
+        self.clip_list.setEnabled(True)  # Empty libraries remain valid drop targets.
         for control in (self.select_all_clips, self.clip_up, self.clip_down,
                         self.clip_remove, self.open_clip_button, self.queue_mode):
             control.setEnabled(idle and bool(self.clips))
@@ -305,21 +384,36 @@ class SequenceMixin:
             self._activate_clip(next(clip.id for clip in self.clips if clip.id in selected))
 
     def _activate_clip(self, clip_id):
-        if self.busy:
-            return
         clip = self._clip(clip_id)
-        if clip is None or clip.id == self.active_clip_id:
+        if clip is None:
+            return
+        if self.busy:
+            if (self._job_kind == "clip-preview" and self.worker is not None
+                    and (clip.id != self._clip_preview_target or self.worker.cancel_event.is_set())):
+                self._activate_after_job = None if clip.id == self.active_clip_id else clip.id
+                self._queue_after_prepare = None
+                self.worker.cancel()
+                self._proxy_warmup.interrupt()
+            return
+        if clip.id == self.active_clip_id:
             return
         from .logging import get_logger
+        if getattr(self, "_opening_id", None) != clip.id:
+            self._opening_id = clip.id
+            self._opening_start = time.perf_counter()
         get_logger('import').info('准备打开素材 clip=%s file=%s',clip.id,Path(clip.info.path).name)
         if not clip.info.proxy or not Path(clip.info.proxy).is_file():
             # Only the chosen clip needs an exact CFR proxy. The rest of the
             # sequence remains metadata-only until opened, including on restore.
             from .media import import_video
+            from .proxy_warmup import open_after_warmup
             self._stash_clip()
             self._stop_play()
+            preparation = self._proxy_warmup.before_open(clip.info.path)
             import_feedback = getattr(self, '_import_feedback', None)
             def prepared(info):
+                if self.worker is None or self.worker.cancel_event.is_set():
+                    return
                 current = self._clip(clip_id)
                 if current is None:
                     return
@@ -341,10 +435,14 @@ class SequenceMixin:
                 current.status = ''
                 self._activate_after_job = clip_id
                 if import_feedback:self._import_feedback = import_feedback
-                self._refresh_sequence()
-            self._job(import_video, (clip.info.path,), prepared,
-                      '素材已添加 · 正在为当前素材准备流畅预览（其它素材按需准备）…')
+            self._clip_preview_target = clip.id
+            if preparation is None or not preparation.finished.is_set():
+                self._quick_preview.begin(clip)
+            self._job(open_after_warmup if preparation else import_video,
+                      (clip.info.path, preparation) if preparation else (clip.info.path,), prepared,
+                      f'正在准备预览 · {Path(clip.info.path).name}', preparing_clip=True)
             return
+        self._proxy_warmup.interrupt()
         self._stash_clip()
         self._stop_play()
         self._switching_clip = True
@@ -366,24 +464,28 @@ class SequenceMixin:
             self.strip.load_state(clip.timebar_state, clip.info.frames, clip.info.fps, clip.start, clip.end)
             self._prepare_preview_pending = False
             self._refresh_anchors()
-            self._refresh_issues()
-            self._rebuild_plan()
-            self._seek(clip.frame)
             if self.track is not None:
                 self._tracking_done(self.track)
                 self.dirty = clip.dirty
+                if not is_complete(self.track):
+                    self._rebuild_plan()
             else:
+                self._refresh_issues()
+                self._rebuild_plan()
                 self.performance_label.setText("尚未跟踪当前素材")
-            self._update_strip()
+            self._seek(clip.frame)
             self.track_button.setText("重新跟踪" if self.track is not None else "开始跟踪")
             self.status_label.setText(f"已打开素材 · {Path(clip.info.path).name} · {clip.summary}")
-            get_logger('import').info('素材画面已打开 clip=%s frame=%d',clip.id,self.frame_index)
+            get_logger('import').info('素材画面已打开 clip=%s frame=%d 完整预览耗时=%.1fms',
+                                      clip.id, self.frame_index, (time.perf_counter()-self._opening_start)*1000)
         except Exception as error:
             self._error(str(error))
         finally:
+            self._opening_id = None
             self._switching_clip = False
             self._ready = True
         self._sync_ui()
+        self._proxy_warmup.schedule()
         if self.settings().tracking_mode == "precision":
             self._prepare_precision_preview()
 
@@ -422,6 +524,8 @@ class SequenceMixin:
             clip = Clip(item["info"], replace(defaults))
             self.clips.append(clip)
             new_ids.add(clip.id)
+        if new_ids and hasattr(self, 'asset_search'):
+            self.asset_search.clear()
         self._refresh_sequence(new_ids)
         cancelled = self.worker is not None and self.worker.cancel_event.is_set()
         text = f"{'导入已取消 · ' if cancelled else ''}已添加 {len(new_ids)} 条素材 · 失败 {len(failed)} 条。"
@@ -451,6 +555,8 @@ class SequenceMixin:
             if self.clips[index].id in selected and self.clips[other].id not in selected:
                 self.clips[index], self.clips[other] = self.clips[other], self.clips[index]
         self._sequence_changed = True
+        self._proxy_warmup.interrupt()
+        self._proxy_warmup.schedule()
         self._refresh_sequence(selected)
 
     def _remove_clips(self, checked=False, *, clip_ids=None):
@@ -467,6 +573,7 @@ class SequenceMixin:
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
         remaining = [clip for clip in self.clips if clip.id not in selected]
+        self._proxy_warmup.interrupt()
         self._paused_queue_ids = [value for value in self._paused_queue_ids if value not in selected]
         for clip_id in selected:
             self._paused_by_clip.pop(clip_id, None)
@@ -509,6 +616,7 @@ class SequenceMixin:
             self.active_clip_id = None
             self._activate_clip(self.clips[0].id)
         self._refresh_sequence()
+        self._proxy_warmup.schedule()
         self.status_label.setText(f"已从序列删除 {len(selected)} 条素材，原视频保留。")
 
     def _start_queue(self):
@@ -537,6 +645,7 @@ class SequenceMixin:
                 return
         if hasattr(self, '_timebar_histories'):
             for clip in clips:self._timebar_histories.pop(clip.id, None)
+        self._proxy_warmup.interrupt()
         self._begin_live_preview()
         self._mark_workflow(1)
         self._live_queue_follow = True
@@ -583,10 +692,10 @@ class SequenceMixin:
                 return
             context = self._pause_context_for(track)
             from .logging import get_logger
-            from .tracking_pause import computed_mask
+            from .tracking_pause import computed_mask, requested_frame_count
             get_logger('queue').info('批量跟踪暂停 素材=%s 原因=%s 帧=%d 方向=%d 已测量=%d/%d',
                 Path(clip.info.path).name, track.reason, track.frame, track.direction,
-                int(computed_mask(track.result).sum()), track.result.count)
+                int(computed_mask(track.result).sum()), requested_frame_count(track.result))
             self._paused_by_clip[clip_id] = context
             clip.track = clip.retrack_previous = track.result
             clip.tracking_resume = track.resume
@@ -599,7 +708,7 @@ class SequenceMixin:
                 self._live_follow_clip_id = None
             if clip_id == self.active_clip_id:
                 self._tracking_paused(track)
-            self._refresh_sequence()
+            self._refresh_clip_row(clip_id)
             return
         if error == "正在跟踪":
             self._queue_running_ids.add(clip_id)
@@ -629,7 +738,7 @@ class SequenceMixin:
             clip.retrack_previous = None
             if clip.id == self.active_clip_id:
                 self._tracking_done(track)
-        self._refresh_sequence()
+        self._refresh_clip_row(clip_id)
 
     def _show_queue_task(self, clip_id):
         clip = self._clip(clip_id)

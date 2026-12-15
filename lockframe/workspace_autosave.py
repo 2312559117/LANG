@@ -1,10 +1,12 @@
 """Atomic, bounded local workspace generations; never overwrite user projects."""
 from copy import deepcopy
-from dataclasses import replace
+from collections import OrderedDict
+from dataclasses import fields, replace
+import numpy as np
 from pathlib import Path
 import hashlib,json,re,shutil,time,uuid,math
 from .media import check_cancel
-from .sequence import save_sequence,read_sequence
+from .sequence import encode_sequence, encode_track_result, read_sequence
 from .workspace_data import atomic_json,data_root
 
 MAX_MEMORY=64*1024**2
@@ -31,8 +33,15 @@ def freeze_clips(clips):
             total+=sum(value.nbytes for value in (track.positions,track.boxes,track.confidence,track.homographies,track.confidence_grids) if value is not None)
             total+=track.count*16
     if total>MAX_MEMORY:raise ValueError('自动保存快照超过64 MiB预算，请分开保存素材序列；当前工程未修改')
-    memo={}
-    return [replace(clip,info=replace(clip.info),settings=deepcopy(clip.settings),anchors=dict(clip.anchors),
+    # These two large validated lists contain only immutable str/bool values.
+    # Copy their storage in C instead of dispatching deepcopy for every frame.
+    memo = {}
+    for clip in clips:
+        if clip.track is not None:
+            for values in (clip.track.states, clip.track.performance.get("computed_frames")):
+                if isinstance(values, list):
+                    memo[id(values)] = values.copy()
+    return [replace(clip,info=replace(clip.info),settings=deepcopy(clip.settings),anchors=deepcopy(clip.anchors),
         track=deepcopy(clip.track,memo),precision_info=None,retrack_previous=None,tracking_resume=None,
         timebar_state=deepcopy(clip.timebar_state),tracking_sections=deepcopy(clip.tracking_sections),
         review_marks=dict(clip.review_marks)) for clip in clips]
@@ -60,44 +69,145 @@ def _generation(folder,name):
     return path
 
 
-def write_workspace(clips,view,folder,cancel,progress=None):
-    folder=Path(folder);folder.mkdir(parents=True,exist_ok=True);check_cancel(cancel)
-    if len(json.dumps(view,ensure_ascii=False).encode())>480*1024:raise ValueError('工作区视图和草稿过大，未覆盖上次自动保存')
-    previous=_manifest(folder)
-    prior_entry=None
-    if previous:
-        for entry in (previous['latest'],previous['previous']):
-            if entry is None:continue
-            try:
-                path=_generation(folder,entry['file'])
-                if path.stat().st_size<=100*1024**2 and hashlib.sha256(path.read_bytes()).hexdigest()==entry['sha256']:
-                    prior_entry=entry;break
-            except (OSError,ValueError):continue
-    root=folder.parent
-    used=sum(path.stat().st_size for path in root.glob('*/*.locksequence') if path.is_file())
-    if used+100*1024**2>MAX_DISK:raise OSError('自动保存空间接近1 GiB上限，请在恢复管理中清理不需要的旧记录')
-    if shutil.disk_usage(folder).free<256*1024**2:raise OSError('磁盘空间不足256 MiB，已保留上次自动保存')
-    generation=folder/(uuid.uuid4().hex+'.locksequence');committed=False
+def _track_key(track, total_frames):
+    """Hash all persisted fields. In-place edits must invalidate cached JSON too."""
+    digest = hashlib.sha256()
+    metadata = {}
+    for field in fields(track):
+        value = getattr(track, field.name)
+        if isinstance(value, np.ndarray) and value.dtype.kind in "fiub":
+            array = np.ascontiguousarray(value)
+            digest.update(json.dumps([field.name, array.dtype.str, array.shape]).encode())
+            digest.update(memoryview(array).cast("B"))
+        else:
+            metadata[field.name] = value
+    digest.update(json.dumps([total_frames, metadata], ensure_ascii=False,
+                             default=lambda x: x.tolist(), separators=(",", ":")).encode())
+    return digest.digest()
+
+
+class TrackEncodingCache:
+    """Single-writer, per-window cache. No mutable tracks or disk references."""
+    def __init__(self, budget=32 * 1024**2):
+        self.budget = budget
+        self.entries = OrderedDict()
+        self.size = 0
+
+    def encode(self, track, total_frames):
+        key = _track_key(track, total_frames)
+        if key in self.entries:
+            # JSON can normalize key types. Always validate the current model.
+            track.validate(total_frames)
+            self.entries.move_to_end(key)
+            return self.entries[key]
+        encoded = encode_track_result(track, total_frames)
+        if len(encoded) <= self.budget:
+            while self.size + len(encoded) > self.budget:
+                self.size -= len(self.entries.popitem(last=False)[1])
+            self.entries[key] = encoded
+            self.size += len(encoded)
+        return encoded
+
+
+def _verified_generation(folder, entry):
+    path = _generation(folder, entry["file"])
+    if path.stat().st_size > 100 * 1024**2:
+        raise ValueError("自动保存文件过大")
+    with path.open("rb") as stream:
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024**2), b""):
+            digest.update(block)
+    if digest.hexdigest() != entry["sha256"]:
+        raise ValueError("自动保存校验失败")
+    digest.update(json.dumps(entry["view"], sort_keys=True, ensure_ascii=False, allow_nan=False).encode())
+    if digest.hexdigest() != entry["digest"]:
+        raise ValueError("自动保存视图校验失败")
+    return path
+
+
+def save_sequence(path, encoded):
+    # The UUID is invisible to recovery until manifest.json is committed.
+    stream = path.open("xb")  # Never clean up a file we failed to create.
+    written = False
     try:
-        save_sequence(generation,clips);check_cancel(cancel)
-        digest=hashlib.sha256(generation.read_bytes()+json.dumps(view,sort_keys=True,ensure_ascii=False,allow_nan=False).encode()).hexdigest()
-        if previous and prior_entry is previous['latest'] and prior_entry['digest']==digest:
-            return dict(saved=False,time=previous['latest']['time'],folder=str(folder))
-        stamp=time.time();entry=dict(file=generation.name,digest=digest,sha256=hashlib.sha256(generation.read_bytes()).hexdigest(),
-            view=view,time=stamp,count=len(clips),names=[Path(clip.info.path).name for clip in clips[:3]])
-        manifest=dict(format='tomato-workspace-recovery',version=1,clean=False,acknowledged=False,
-            latest=entry,previous=prior_entry)
-        check_cancel(cancel);atomic_json(folder/'manifest.json',manifest);committed=True
-        keep={entry['file'],(manifest['previous'] or {}).get('file')}
-        for path in folder.glob('*.locksequence'):
-            if path.name not in keep and GENERATION.fullmatch(path.name):
-                try:_generation(folder,path.name).unlink(missing_ok=True)
+        with stream:
+            if stream.write(encoded) != len(encoded):
+                raise OSError("自动保存写入不完整，已保留上次记录")
+        written = True
+    finally:
+        if not written:
+            path.unlink(missing_ok=True)
+
+
+def write_workspace(clips, view, folder, cancel, progress=None, *, track_cache=None):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    check_cancel(cancel)
+    view_bytes = json.dumps(view, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+    if len(view_bytes) > 480 * 1024:
+        raise ValueError("工作区视图和草稿过大，未覆盖上次自动保存")
+    previous = _manifest(folder)
+    prior_entry = None
+    if previous:
+        for candidate in (previous["latest"], previous["previous"]):
+            if candidate is None:
+                continue
+            try:
+                _verified_generation(folder, candidate)
+            except (OSError, ValueError):
+                continue
+            prior_entry = candidate
+            break
+
+    def encode(track, total_frames):
+        check_cancel(cancel)
+        encoder = track_cache.encode if track_cache is not None else encode_track_result
+        return encoder(track, total_frames)
+
+    # Hash once before creating any files. Identical requests leave both
+    # generations and their timestamps untouched, even after an app restart.
+    content = encode_sequence(clips, encode_track=encode)
+    check_cancel(cancel)
+    checksum = hashlib.sha256(content)
+    sha256 = checksum.hexdigest()
+    checksum.update(view_bytes)
+    digest = checksum.hexdigest()
+    if len(content) > MAX_DISK:
+        raise OSError("自动保存超过空间上限，请在恢复管理中清理不需要的旧记录")
+    if (previous and prior_entry is previous["latest"] and prior_entry["digest"] == digest
+            and prior_entry["sha256"] == sha256):
+        return dict(saved=False, time=prior_entry["time"], folder=str(folder))
+
+    used = sum(path.stat().st_size for path in folder.parent.glob("*/*.locksequence") if path.is_file())
+    if used + len(content) > MAX_DISK:
+        raise OSError("自动保存空间接近1 GiB上限，请在恢复管理中清理不需要的旧记录")
+    if shutil.disk_usage(folder).free < 256 * 1024**2:
+        raise OSError("磁盘空间不足256 MiB，已保留上次自动保存")
+    generation = folder / (uuid.uuid4().hex + ".locksequence")
+    save_sequence(generation, content)
+    committed = False
+    try:
+        check_cancel(cancel)
+        stamp = time.time()
+        entry = dict(file=generation.name, digest=digest, sha256=sha256, view=view, time=stamp,
+                     count=len(clips), names=[Path(clip.info.path).name for clip in clips[:3]])
+        manifest = dict(format="tomato-workspace-recovery", version=1, clean=False,
+                        acknowledged=False, latest=entry, previous=prior_entry)
+        check_cancel(cancel)
+        atomic_json(folder / "manifest.json", manifest)
+        committed = True
+        keep = {entry["file"], (prior_entry or {}).get("file")}
+        for path in folder.glob("*.locksequence"):
+            if path.name not in keep and GENERATION.fullmatch(path.name) and not path.is_symlink():
+                try:
+                    path.unlink(missing_ok=True)
                 except OSError as error:
                     from .logging import get_logger
-                    get_logger('autosave').warning('新快照已提交，旧代暂未清理 %s',error)
-        return dict(saved=True,time=stamp,folder=str(folder),file=str(generation))
+                    get_logger("autosave").warning("新快照已提交，旧代暂未清理 %s", error)
+        return dict(saved=True, time=stamp, folder=str(folder), file=str(generation))
     finally:
-        if not committed:generation.unlink(missing_ok=True)
+        if not committed:
+            generation.unlink(missing_ok=True)
 
 
 def recover_workspace(folder):
@@ -107,9 +217,7 @@ def recover_workspace(folder):
     for entry in (manifest.get('latest'),manifest.get('previous')):
         if not isinstance(entry,dict):continue
         try:
-            path=_generation(folder,entry['file'])
-            if path.stat().st_size>100*1024**2:raise ValueError('自动保存文件过大')
-            if hashlib.sha256(path.read_bytes()).hexdigest()!=entry.get('sha256'):raise ValueError('自动保存校验失败')
+            path=_verified_generation(folder,entry)
             return read_sequence(path),entry.get('view',{}),entry
         except Exception as error:errors.append(str(error))
     raise ValueError('自动保存及备用代均无法读取：'+'；'.join(errors))

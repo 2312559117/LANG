@@ -48,8 +48,9 @@ class WorkspaceFeaturesMixin:
 
     def _workspace_view_snapshot(self):
         ids=[clip.id for clip in self.clips]
+        selected_ids=self._selected_clip_ids()
         view=dict(active_index=ids.index(self.active_clip_id) if self.active_clip_id in ids else 0,
-            selected=[i for i,clip in enumerate(self.clips) if clip.id in self._selected_clip_ids()],
+            selected=[i for i,clip in enumerate(self.clips) if clip.id in selected_ids],
             sequence_path=self.sequence_path,clock=self._retime_clock,output_step=self._retime_output_step,
             source_zoom=self.canvas.zoom_factor,output_zoom=self.canvas.output_zoom,
             source_center=[self.canvas._view_center.x(),self.canvas._view_center.y()],

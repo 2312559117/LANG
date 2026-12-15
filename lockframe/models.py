@@ -148,6 +148,24 @@ class TrackResult:
             raise ValueError("跟踪数据尺寸不正确")
         if self.confidence.shape != (n,) or len(self.states) != n:
             raise ValueError("跟踪数据长度不正确")
+        if self.performance.get('sparse_sections') and 'computed_frames' not in self.performance:
+            raise ValueError('稀疏分段缺少实测位图')
+        if 'computed_frames' in self.performance:
+            values = self.performance['computed_frames']
+            if not isinstance(values, list) or len(values) != n or not all(type(value) is bool for value in values):
+                raise ValueError('跟踪实测位图无效')
+            measured = np.asarray(values, dtype=bool)
+            sections = self.performance.get('tracking_sections', [])
+            if sections:
+                from .tracking_sections import normalize_sections
+                sections = normalize_sections(sections, self.start, self.end, require_coverage=False)
+                expected = np.zeros(n, dtype=bool)
+                for section in sections:
+                    expected[section['start']-self.start:section['end']-self.start+1] = True
+            else:
+                expected = np.ones(n, dtype=bool)
+            if np.any(measured & ~expected) or (self.performance.get('complete', True) and not np.array_equal(measured, expected)):
+                raise ValueError('跟踪实测位图与分段不一致')
         if not all(np.isfinite(a).all() for a in (self.positions, self.boxes, self.confidence)):
             raise ValueError("跟踪数据含无效数值")
         if not set(self.states) <= {"manual", "tracked", "recovered", "lost"}:
@@ -159,15 +177,22 @@ class TrackResult:
         if np.any(self.confidence < 0) or np.any(self.confidence > 1):
             raise ValueError("跟踪可信度数据无效")
         if self.homographies is not None:
-            from .planar import UNIT_CORNERS, project
+            from .planar import UNIT_CORNERS
             matrices = np.asarray(self.homographies)
             if matrices.shape != (n, 3, 3) or not np.isfinite(matrices).all():
                 raise ValueError("平面跟踪矩阵尺寸或数值无效")
-            for matrix in matrices:
-                denominators = np.column_stack([UNIT_CORNERS, np.ones(4)]) @ matrix[2]
-                if (abs(np.linalg.det(matrix)) < 1e-12 or np.any(denominators <= 0)
-                        or not np.isfinite(project(UNIT_CORNERS, matrix)).all()):
-                    raise ValueError("平面跟踪矩阵退化或跨越无穷远")
+            # Same four-corner projection as planar.project, bounded even on long clips.
+            corners = np.column_stack([UNIT_CORNERS, np.ones(4)])
+            for offset in range(0, n, 4096):
+                chunk = matrices[offset:offset + 4096]
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    projected = corners @ chunk.swapaxes(1, 2)
+                    depth = projected[:, :, 2:]
+                    determinant = np.linalg.det(chunk)
+                    if (not np.isfinite(determinant).all() or np.any(np.abs(determinant) < 1e-12)
+                            or np.any(depth <= 0) or not np.isfinite(projected).all()
+                            or not np.isfinite(projected[:, :, :2] / depth).all()):
+                        raise ValueError("平面跟踪矩阵退化或跨越无穷远")
         if self.confidence_grids is not None:
             values = np.asarray(self.confidence_grids)
             if (values.shape != (n, 4, 4) or not np.isfinite(values).all()

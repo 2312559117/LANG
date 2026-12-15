@@ -81,7 +81,7 @@ class Timebar(QWidget):
     def media_status(self):
         result=self._media_result
         if not self._media_source:state='error' if self._media_error else 'empty'
-        elif result is not None and result.key==self._media_key:
+        elif result is not None and result.key==self._media_key and result.complete:
             state='error' if result.video_error or result.audio_error else 'ready'
         else:state='busy' if self._media_busy else 'pending'
         return dict(state=state,identity=self._media_source.identity if self._media_source else None,
@@ -126,9 +126,15 @@ class Timebar(QWidget):
         self._media_key=request.key;self._media_service.request(request)
 
     def _accept_media(self,result):
-        if not self._media_source or result.identity!=self._media_source.identity or result.key!=self._media_key:return
+        if self._media_busy or not self._media_source or result.identity!=self._media_source.identity or result.key!=self._media_key:return
+        previous=self._media_result
+        reused=0
+        if previous and previous.key==result.key:
+            reused=next((i for i,(a,b) in enumerate(zip(previous.images,result.images)) if a is not b), min(len(previous.images),len(result.images)))
+        pixmaps=list(self._media_pixmaps[:reused])
+        pixmaps.extend(QPixmap.fromImage(QImage(a.data,a.shape[1],a.shape[0],a.strides[0],QImage.Format.Format_RGB888).copy()) for a in result.images[reused:])
         self._media_result=result
-        self._media_pixmaps=tuple(QPixmap.fromImage(QImage(a.data,a.shape[1],a.shape[0],a.strides[0],QImage.Format.Format_RGB888).copy()) for a in result.images)
+        self._media_pixmaps=tuple(pixmaps)
         self._media_revision+=1;self._base_token=None;self.update()
 
     def close_media(self):

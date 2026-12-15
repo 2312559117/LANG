@@ -154,11 +154,11 @@ class SectionsPanel(QWidget):
         if pending is not None:
             text = f'入点：第 {pending+1} 帧 → 定位出点后按 O。分段仅影响跟踪，不改变视频时长。'
         elif not w.tracking_sections:
-            text = '定位 → I 入点 → O 出点 → 左原片选目标。各段需覆盖保留范围，随后点开始跟踪。'
+            text = '定位 → I 入点 → O 出点 → 左原片选目标。未分段保留原画、不锁定。'
         else:
             try:
                 tracking_ranges(True, w.tracking_sections, w.anchors, w.start_spin.value()-1, w.end_spin.value()-1)
-                text = f'{len(w.tracking_sections)}段已就绪 · 点击开始跟踪；段内独立参考，不跨段插值。'
+                text = f'{len(w.tracking_sections)}段已就绪 · 仅跟踪所选分段；未分段保留原画、不锁定。'
             except ValueError as error:
                 text = str(error)
         self.status.setText(text)

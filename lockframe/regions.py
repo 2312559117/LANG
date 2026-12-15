@@ -59,7 +59,9 @@ def shape_matches(result,settings):
 
 def anchors_match(result,anchors,start,end):
     if result is None or result.anchors is None:return True
-    current={int(f):tuple(box) for f,box in anchors.items() if start<=int(f)<=end}
+    sections = result.performance.get('tracking_sections', [])
+    current={int(f):tuple(box) for f,box in anchors.items() if start<=int(f)<=end
+             and (not sections or any(s['start']<=int(f)<=s['end'] for s in sections))}
     old={int(f):tuple(box) for f,box in result.anchors.items()}
     return old==current
 

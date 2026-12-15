@@ -11,6 +11,14 @@ from .ui_icons import icon
 
 class ClipList(QListWidget):
     """Adapt grid cells to the material panel without changing the item model."""
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.count()==0:
+            painter=QPainter(self.viewport());painter.setPen(QColor('#a8a196'))
+            painter.drawText(self.viewport().rect().adjusted(12,12,-12,-12),
+                             Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                             '拖入视频，或点击导入素材')
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.update_grid()
@@ -88,6 +96,8 @@ class ClipDelegate(QStyledItemDelegate):
         painter.setPen(QPen(QColor('#e88c51' if selected else '#242320'),1))
         painter.setBrush(QColor('#23221f' if selected else '#242320' if hovered else '#20201f'))
         painter.drawRoundedRect(row.adjusted(.5,.5,-.5,-.5),4,4)
+        if data.get('active'):
+            painter.fillRect(QRectF(row.left()+1,row.top()+5,3,max(1.,row.height()-10)),QColor('#e88c51'))
         thumbnail = QRect(option.rect.x()+8,option.rect.y()+10,102,60)
         painter.fillRect(thumbnail, QColor("#151412"))
         pixmap = data.get("thumbnail")
@@ -103,6 +113,11 @@ class ClipDelegate(QStyledItemDelegate):
             painter.drawText(thumbnail, Qt.AlignmentFlag.AlignCenter,
                              "无预览" if data.get("thumbnail_state")=="failed" else "加载中")
         painter.restore()
+        if data.get('active'):
+            painter.fillRect(QRect(thumbnail.left()+2,thumbnail.top()+2,32,16),QColor(12,11,10,215))
+            active_font=QFont('Microsoft YaHei UI');active_font.setPixelSize(10);painter.setFont(active_font)
+            painter.setPen(QColor('#fff2df'))
+            painter.drawText(QRect(thumbnail.left()+2,thumbnail.top()+2,32,16),Qt.AlignmentFlag.AlignCenter,'当前')
         duration=duration_text(data.get('duration'))
         if duration!='—':
             badge=QRect(thumbnail.right()-39,thumbnail.bottom()-18,39,18)

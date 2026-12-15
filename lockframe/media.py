@@ -247,16 +247,17 @@ def set_cache_dir(preferences, path: str | None) -> None:
 
 
 def run_ffmpeg(args: list[str], cancel: threading.Event, duration: float = 0,
-               progress=None, *, stall_timeout=None) -> None:
+               progress=None, *, stall_timeout=None, low_priority=False) -> None:
     with tempfile.TemporaryDirectory(prefix="lockframe-process-") as directory:
         progress_path = Path(directory) / "progress.txt"
         error_path = Path(directory) / "stderr.txt"
         command = [find_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin",
                    "-progress", str(progress_path), "-y", *args]
+        flags = NO_WINDOW | (getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0) if low_priority else 0)
         with error_path.open("wb") as errors:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=errors,
-                                       creationflags=NO_WINDOW)
+                                       creationflags=flags)
             try:
                 last_activity = time.monotonic()
                 last_stamp = None
@@ -310,7 +311,7 @@ def inspect_video(path: str, cancel: threading.Event, progress=None) -> VideoInf
     return info
 
 
-def import_video(path: str, cancel: threading.Event, progress=None) -> VideoInfo:
+def import_video(path: str, cancel: threading.Event, progress=None, *, low_priority=False) -> VideoInfo:
     check_cancel(cancel)
     if progress:progress(0.)
     info = probe(path, cancel)
@@ -332,7 +333,7 @@ def import_video(path: str, cancel: threading.Event, progress=None) -> VideoInfo
                 str(partial),
             ], cancel, info.duration,
                 (lambda value: progress(.02 + .94 * value)) if progress else None,
-                stall_timeout=120)
+                stall_timeout=120, low_priority=low_priority)
             check_cancel(cancel)
             if file_fingerprint(info.path) != info.fingerprint:
                 raise ValueError("原视频在导入时发生变化，请重新导入")
@@ -455,8 +456,17 @@ def prepare_precision_video(info: VideoInfo, cancel: threading.Event, progress=N
 
 
 class FrameReader:
-    def __init__(self, path: str):
-        self.capture = cv2.VideoCapture(path)
+    def __init__(self, path: str, *, interactive=False):
+        # All-intra proxies don't need a full CPU-sized decode queue for one
+        # seek. Keep the default backend for originals and analysis readers.
+        self.capture = None
+        if interactive and hasattr(cv2, "CAP_PROP_N_THREADS"):
+            try:
+                self.capture = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 2])
+            except cv2.error:
+                pass
+        if self.capture is None or not self.capture.isOpened():
+            self.capture = cv2.VideoCapture(path)
         self.next_frame = 0
         self._last_frame = None
         if not self.capture.isOpened():

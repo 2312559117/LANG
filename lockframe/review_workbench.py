@@ -81,4 +81,6 @@ class ReviewWorkbench(QDialog):
         else:clip.review_marks.pop(item.key,None)
         clip.dirty=True;self.host._sequence_changed=True
         if clip.id==self.host.active_clip_id:self.host.dirty=True
+        if hasattr(self.host, '_refresh_clip_row'):
+            self.host._refresh_clip_row(clip.id)
         self.changed.emit();self.refresh()

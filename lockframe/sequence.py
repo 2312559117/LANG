@@ -1,14 +1,15 @@
 """Independent clip workspaces and a bounded, cancellable tracking queue."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait, FIRST_COMPLETED, as_completed
 import json
 import multiprocessing as mp
 import queue
 import time
 import uuid
+import threading
 
 import numpy as np
 
@@ -55,6 +56,26 @@ class Clip:
         return any(self.start <= frame <= self.end for frame in self.anchors)
 
     @property
+    def result_current(self):
+        """Fast in-memory check for list status, not a replacement for export validation."""
+        track = self.track
+        if track is None or not track.performance.get('complete', True):
+            return False
+        from .regions import shape_matches, anchors_match
+        from .section_workflow import sections_match
+        if ((self.start, self.end) != (track.start, track.end)
+                or track.tracking_mode != self.settings.tracking_mode
+                or not shape_matches(track, self.settings)
+                or not sections_match(track, self.section_tracking, self.tracking_sections, self.start, self.end)
+                or not anchors_match(track, self.anchors, self.start, self.end)):
+            return False
+        for name, default in (("perspective", False), ("smoothness", 3),
+                              ("adaptive_reference", False), ("planar_region", False)):
+            if track.performance.get(name, default) != getattr(self.settings, name):
+                return False
+        return True
+
+    @property
     def summary(self):
         if self.status:
             return self.status
@@ -70,16 +91,23 @@ class Clip:
             if can_resume_without_edit(dict(result=self.track,frame=frame,reason=self.track.performance.get('tracking_pause',{}).get('reason'))):
                 return '已暂停检查 · 可直接继续'
             return f"已暂停 · 修正第 {frame + 1} 帧后继续"
-        from .regions import shape_matches, anchors_match
-        from .section_workflow import sections_match
-        if (not shape_matches(self.track, self.settings)
-                or not sections_match(self.track, self.section_tracking, self.tracking_sections, self.start, self.end)
-                or not anchors_match(self.track, self.anchors, self.start, self.end)):
-            return "区域已修改 · 待重跟踪"
+        if not self.result_current:
+            from .regions import shape_matches, anchors_match
+            from .section_workflow import sections_match
+            if (not shape_matches(self.track, self.settings)
+                    or not sections_match(self.track, self.section_tracking, self.tracking_sections, self.start, self.end)
+                    or not anchors_match(self.track, self.anchors, self.start, self.end)):
+                return "区域已修改 · 待重跟踪"
+            return "范围或跟踪设置已改变 · 待重跟踪"
         return f"待修正 {len(self.track.lost_frames)} 帧" if self.track.lost_frames else "已完成"
 
 
 def import_many(paths, cancel, progress=None, *, metadata_only=False):
+    # Metadata probing is independent between clips. Bound the concurrency to
+    # avoid spawning an FFprobe per file in large batches. Keep final ordering
+    # and cancellation semantics deterministic; proxy generation stays serial.
+    if metadata_only and len(paths) >= 4:
+        return _import_metadata_parallel(paths, cancel, progress)
     results = []
     for index, path in enumerate(paths):
         if cancel.is_set():
@@ -102,36 +130,103 @@ def import_many(paths, cancel, progress=None, *, metadata_only=False):
     return results
 
 
-def _payload(clip):
-    result = asdict(clip)
-    result.pop("precision_info")
-    result.pop("status")
-    result.pop("retrack_previous")
-    result.pop("tracking_resume")
-    result["dirty"] = False
-    return result
+def _import_metadata_parallel(paths, cancel, progress=None):
+    paths = list(paths)
+    fractions = [0.] * len(paths)
+    lock = threading.Lock()
+
+    def probe_one(index, path):
+        def report(value):
+            check_cancel(cancel)
+            with lock:
+                fractions[index] = max(fractions[index], min(1., max(0., float(value))))
+                if progress:
+                    progress(sum(fractions) / len(paths),
+                             f"读取素材信息 · {Path(path).name} · {fractions[index]:.0%}")
+        try:
+            check_cancel(cancel)
+            if progress:
+                report(0.)
+                info = inspect_video(path, cancel, report)
+            else:
+                info = inspect_video(path, cancel)
+            check_cancel(cancel)
+            if progress:
+                report(1.)
+            return {"info": info, "path": path}
+        except Cancelled:
+            return None
+        except Exception as error:
+            if cancel.is_set():
+                return None
+            if progress:
+                with lock:
+                    fractions[index] = 1.
+                    progress(sum(fractions) / len(paths), f"读取失败 · {Path(path).name}")
+            return {"path": path, "error": str(error)}
+
+    if cancel.is_set():
+        return []
+    results = [None] * len(paths)
+    with ThreadPoolExecutor(max_workers=min(3, len(paths)), thread_name_prefix='tomato-import') as executor:
+        futures = {executor.submit(probe_one, index, path): index for index, path in enumerate(paths)}
+        for future in as_completed(futures):
+            results[futures[future]] = future.result()
+    # Only the contiguous completed prefix is returned when interrupted, so
+    # later tasks cannot unexpectedly appear ahead of a cancelled material.
+    if cancel.is_set():
+        first_missing = next((i for i, item in enumerate(results) if item is None), len(results))
+        return results[:first_missing]
+    return [item for item in results if item is not None]
+
+
+def _sequence_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"),
+                      default=lambda item: item.tolist()).encode("utf-8")
+
+
+def encode_track_result(track, total_frames):
+    track.validate(total_frames)
+    return _sequence_json({f.name: getattr(track, f.name) for f in fields(track)})
+
+
+def encode_sequence(clips, encode_track=None):
+    """Encode v1 in clip order, without copying decoders, resume state or old tracks."""
+    from .section_workflow import section_configuration
+    if not 1 <= len(clips) <= 500:
+        raise ValueError("一个素材序列应包含 1–500 条素材")
+    encode_track = encode_track or encode_track_result
+    parts = [b'{"format":"tomato-sequence","version":1,"clips":[']
+    total = len(parts[0]) + 2
+    for i, clip in enumerate(clips):
+        clip.settings.validate()
+        section_configuration(clip.section_tracking, clip.tracking_sections, clip.info.frames)
+        head = dict(info={f.name: getattr(clip.info, f.name) for f in fields(clip.info)},
+                    settings={f.name: getattr(clip.settings, f.name) for f in fields(clip.settings)}, anchors=clip.anchors,
+                    start=clip.start, end=clip.end)
+        tail = dict(frame=clip.frame, project_path=clip.project_path, dirty=False, id=clip.id,
+                    timebar_state=clip.timebar_state, section_tracking=clip.section_tracking,
+                    tracking_sections=clip.tracking_sections, review_marks=clip.review_marks)
+        track = b'null' if clip.track is None else encode_track(clip.track, clip.info.frames)
+        record = (b',' if i else b'', _sequence_json(head)[:-1], b',"track":', track,
+                  b',', _sequence_json(tail)[1:])
+        total += sum(map(len, record))
+        if total > 100 * 1024**2:
+            raise ValueError("序列结果超过 100 MB，请分成多个序列保存")
+        parts.extend(record)
+    parts.append(b']}')
+    return b''.join(parts)
 
 
 def save_sequence(path, clips):
-    if not 1 <= len(clips) <= 500:
-        raise ValueError("一个素材序列应包含 1–500 条素材")
     target = Path(path)
     protected = {Path(value).resolve() for clip in clips for value in (clip.info.path, clip.info.proxy) if value}
     if target.resolve() in protected:
         raise ValueError("序列文件不能覆盖原视频或分析预览")
-    for clip in clips:
-        clip.settings.validate()
-        from .section_workflow import section_configuration
-        section_configuration(clip.section_tracking, clip.tracking_sections, clip.info.frames)
-        if clip.track is not None:
-            clip.track.validate(clip.info.frames)
-    data = {"format": "tomato-sequence", "version": 1, "clips": [_payload(clip) for clip in clips]}
-    content = json.dumps(data, ensure_ascii=False, default=lambda value: value.tolist(), separators=(",", ":"))
-    if len(content.encode("utf-8")) > 100 * 1024**2:
-        raise ValueError("序列结果超过 100 MB，请分成多个序列保存")
+    content = encode_sequence(clips)
     temporary = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
     try:
-        temporary.write_text(content, encoding="utf-8")
+        temporary.write_bytes(content)
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)

@@ -123,6 +123,50 @@ def mstp_v2_crop(gray, box):
     )
 
 
+def mstp_v2_center_correction(gray, box, reference):
+    """Return a nearby, unambiguous translation supported by the seed center."""
+    height, width = reference.shape
+    template = reference[height // 4:height - height // 4,
+                         width // 4:width - width // 4]
+    if min(template.shape) < 12 or template.std() < 9:
+        return None
+    tw = max(8, round(box[2] * template.shape[1] / width))
+    th = max(8, round(box[3] * template.shape[0] / height))
+    if template.shape != (th, tw):
+        template = cv2.resize(template, (tw, th), interpolation=cv2.INTER_LINEAR)
+    cx, cy = box[:2] + box[2:] / 2
+    aligned = cv2.getRectSubPix(gray, (tw, th), (cx, cy))
+    current = float(cv2.matchTemplate(aligned, template, cv2.TM_CCOEFF_NORMED)[0, 0])
+    if current >= .72:
+        return None
+
+    # Only seek a local translation. A distant similar motif is not evidence
+    # to move the selected target onto a different object.
+    x, y = cx - (tw - 1) / 2, cy - (th - 1) / 2
+    dx, dy = np.clip(np.ceil(box[2:] * .2), 4, 32).astype(int)
+    left, top = max(0, round(x) - dx), max(0, round(y) - dy)
+    right = min(gray.shape[1], round(x) + tw + dx)
+    bottom = min(gray.shape[0], round(y) + th + dy)
+    if right - left < tw or bottom - top < th:
+        return None
+    scores = cv2.matchTemplate(gray[top:bottom, left:right], template, cv2.TM_CCOEFF_NORMED)
+    _, peak, _, (px, py) = cv2.minMaxLoc(scores)
+    shift = np.array([left + px - x, top + py - y])
+    if peak < .86 or peak - current < .18 or np.linalg.norm(shift) < 1.5:
+        return None
+    # Neighboring samples of this peak are part of the same match. Look for
+    # competing peaks outside that neighborhood before accepting the move.
+    radius = max(2, round(min(tw, th) * .12))
+    scores[max(0, py - radius):py + radius + 1, max(0, px - radius):px + radius + 1] = -1.
+    if peak - float(scores.max()) < .075:
+        return None
+    corrected = box.copy()
+    corrected[:2] += shift
+    if np.any(corrected[:2] < 0) or np.any(corrected[:2] + corrected[2:] > gray.shape[::-1]):
+        return None
+    return corrected, peak
+
+
 def _mstp_v2_template_fallback(previous, gray, box, points, reference, adaptive):
     """Local template reacquisition observed in the recovered offline v2."""
     x, y, width, height = np.asarray(box, dtype=np.float64)

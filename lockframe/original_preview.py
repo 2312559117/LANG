@@ -144,6 +144,12 @@ class OriginalPreview(QObject):
         if self._pending is not None and not self._debounce.isActive():
             self._start()
 
+    def frames_for_token(self, token):
+        response = getattr(self, "_response", None)
+        if response and response[0] == token == self._wanted:
+            return response[1]
+        return None
+
     def frames(self, info, indices):
         token = (self.identity(info), tuple(sorted(set(indices))))
         response = getattr(self, '_response', None)

@@ -53,8 +53,27 @@ def check_imports(folder):
         _filter_clips(w,'done');w._import_paths([paths[2]]);wait_job(w,20)
         assert w._ad_filter_mode=='all' and len(w.clips)==3
         assert all(not w.clip_list.item(i).isHidden() for i in range(w.clip_list.count()))
+        # Direct view switches and a search that never selects hidden clips.
+        from PySide6.QtWidgets import QListWidget
+        selected=w._selected_clip_ids()
+        w.asset_search.setText('黄色');application.processEvents()
+        assert sum(not w.clip_list.item(i).isHidden() for i in range(w.clip_list.count()))==1
+        w.asset_select_visible.click()
+        assert w._selected_clip_ids()=={w.clips[1].id} and '已选 1' in w.asset_count.text()
+        w.asset_view_buttons['grid'].click()
+        assert w.clip_list.viewMode()==QListWidget.ViewMode.IconMode
+        w.asset_view_buttons['list'].click();w.asset_search.clear();w._refresh_sequence(selected)
+        assert w.clip_list.viewMode()==QListWidget.ViewMode.ListMode
         w._import_paths(paths)
         assert not w.busy and '已经在序列' in w.status_label.text()
+        from PySide6.QtCore import QMimeData, QPoint, QPointF, QUrl, Qt
+        from PySide6.QtGui import QDragEnterEvent, QDropEvent
+        mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(paths[0]),QUrl('https://example.com/not-local.mp4')])
+        enter=QDragEnterEvent(QPoint(20,20),Qt.DropAction.CopyAction,mime,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(w.clip_list.viewport(),enter)
+        drop=QDropEvent(QPointF(20,20),Qt.DropAction.CopyAction,mime,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(w.clip_list.viewport(),drop)
+        assert enter.isAccepted() and drop.isAccepted() and not w.busy and len(w.clips)==3
         # Partial cancellation returns the completed first item, never the active or later item.
         phase[0]='cancel';cancelled=threading.Event();partial=[]
         def collect(cancel,progress):
@@ -92,20 +111,97 @@ def check_imports(folder):
         finally:media.subprocess.Popen=popen;alarm.join()
         elapsed=time.monotonic()-started
         assert elapsed<2. and children and children[0].poll() is not None
+        from .timeline_media import MediaSource, WorkCancel, make_request, read_film
+        overview=MediaSource.from_info(w.info)
+        request=make_request(overview,0,overview.frames,count=3,include_audio=False)
+        partial=[];token=WorkCancel();token.partial_callback=lambda images:partial.append(len(images))
+        images=read_film(request,token)
+        assert len(images)==3 and partial==[1]
         w.grab().save(str(folder/'导入完成_素材列表.png'))
         grid_report=check_grid_view(w,folder)
         context_report=check_clip_context(w,folder)
+        warmup_report=check_next_proxy(w,folder)
         return dict(mixed_valid=2,failed=2,heartbeat_ticks=len(ticks),
                     inside_clip_progress=True,completion_activated=True,filter_reset=True,
                     duplicate_feedback=True,cancelled_preserves_completed=True,
                     cache_hit_completed=True,lazy_proxy=True,slow_probe_cancelled=True,probe_cancel_seconds=elapsed,
-                    clip_context=context_report,clip_grid=grid_report,
+                    clip_context=context_report,clip_grid=grid_report,proxy_warmup=warmup_report,
+                    direct_search_and_view_switch=True,visible_selection_only=True,progressive_film=True,local_drop=True,
                     note='Generated local clips, corruption/missing input and controlled slow IO; not all Windows shell handlers.')
     finally:
         sequence.inspect_video=original
         if w.worker is not None:
             w.worker.cancel();w.worker.wait(10000);application.processEvents()
         timer.stop();w._confirm_discard=lambda:True;w.close();media.configure_cache_preferences(None)
+
+
+def check_next_proxy(window, folder):
+    """Exercise a real prefetch, then click its clip while encoding is pending."""
+    from unittest.mock import patch
+    from . import media
+    from .sequence import Clip
+    from .thumbnail_check import make_sources, spin
+    from .v072_check import activate, wait_job
+
+    paths = make_sources(folder / "warmup-inputs")
+    cancel = threading.Event()
+    first = Clip(media.import_video(paths[0], cancel))
+    following, third = [Clip(media.inspect_video(path, cancel)) for path in paths[1:]]
+    entered, release = threading.Event(), threading.Event()
+    encode = media.run_ffmpeg
+    encodes = []
+
+    def measure(args, event, *rest, **kwargs):
+        encodes.append(bool(kwargs.get("low_priority")))
+        if kwargs.get("low_priority"):
+            entered.set()
+            while not release.wait(.02):
+                media.check_cancel(event)
+        return encode(args, event, *rest, **kwargs)
+
+    warmup = window._proxy_warmup
+    with patch.object(media, "run_ffmpeg", measure):
+        try:
+            activate(window, [first, following, third])
+            spin(entered.is_set, timeout=8)
+            assert window.active_clip_id == first.id and window.worker is None
+            assert not following.info.proxy and not third.info.proxy
+            window._activate_clip(following.id)
+            assert window.busy and "正在准备预览" in window.status_label.text()
+            assert Path(paths[1]).name in window.status_label.text()
+            from PySide6.QtCore import Qt, QPointF
+            from PySide6.QtTest import QTest
+            poster = window._quick_preview
+            spin(lambda: poster.isVisible() and poster.source_image is not None, timeout=8)
+            assert poster.selectable and window.active_clip_id == first.id
+            assert window.asset_status_bar.source_path == following.info.path
+            assert not window.track_button.isEnabled() and not window.anchors
+            assert poster.source[0, 0, 0] < 50 and poster.source[0, 0, 2] > 180
+            area = poster.source_rect
+            start = (area.topLeft() + QPointF(.25 * area.width(), .25 * area.height())).toPoint()
+            end = area.center().toPoint()
+            QTest.mousePress(poster, Qt.MouseButton.LeftButton, pos=start)
+            QTest.mouseMove(poster, end)
+            window.grab().save(str(folder / "首帧提前框选.png"))
+            release.set()
+            spin(lambda: window.worker is None or window.worker.isFinished(), timeout=10)
+            assert window.busy and poster.dragging
+            QTest.mouseRelease(poster, Qt.MouseButton.LeftButton, pos=end)
+            selected = poster.pending_box
+            assert selected and not first.anchors
+            wait_job(window)
+            assert not poster.isVisible() and window.anchors == {0: selected}
+            assert not first.anchors and window.track_button.isEnabled()
+            assert window.active_clip_id == following.id and window.canvas.source_image is not None
+            assert Path(following.info.proxy).is_file() and encodes == [True]
+            assert not third.info.proxy
+        finally:
+            release.set()
+            warmup.interrupt()
+            spin(lambda: warmup.worker is None, timeout=8)
+            warmup.idle.stop()
+    return dict(serial_warmup=True, reused_in_flight=True, encodes=len(encodes),
+                foreground_status_names_clip=True, early_selection=True, drag_preserved=True)
 
 
 def check_grid_view(window, folder):

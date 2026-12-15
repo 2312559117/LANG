@@ -20,7 +20,8 @@ def tracking_ranges(enabled, sections, anchors, start, end):
     active = active_sections(sections, start, end)
     if not active:
         raise ValueError("请先建立独立跟踪分段，再为每段框选目标")
-    active = normalize_sections(active, start, end)
+    # Independent selections may leave gaps; those frames are not tracked.
+    active = normalize_sections(active, start, end, require_coverage=False)
     section_anchors(active, anchors, start, end)
     return active
 

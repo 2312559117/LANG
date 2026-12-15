@@ -40,6 +40,10 @@ def build_plan(info: VideoInfo, track: TrackResult, settings: Settings) -> Rende
         raise ValueError("跟踪已暂停，不能将未测量的轨迹用于成片")
     settings.validate()
     track.validate(info.frames)
+    from .tracking_pause import computed_mask
+    measured = computed_mask(track)
+    if not measured.any():
+        raise ValueError('没有已跟踪的帧，无法生成画面')
     width, height = output_size(info, settings)
     source_size = np.array([info.width, info.height], dtype=np.float64)
     dest_size = np.array([width, height], dtype=np.float64)
@@ -65,10 +69,10 @@ def build_plan(info: VideoInfo, track: TrackResult, settings: Settings) -> Rende
         b = source_size / 2 - strength * (smoothed - points)
     base_scale = max(width / info.width, height / info.height)
     # t = a - scale*b; source coverage requires dest-size*scale <= t <= 0.
-    valid_geometry = (b > 1e-6).all() and (b < source_size - 1e-6).all()
+    valid_geometry = (b[measured] > 1e-6).all() and (b[measured] < source_size - 1e-6).all()
     if valid_geometry:
-        required_scale = max(base_scale, float(np.max(a / b)),
-                             float(np.max((dest_size - a) / (source_size - b))))
+        required_scale = max(base_scale, float(np.max(a[measured] / b[measured])),
+                             float(np.max((dest_size - a[measured]) / (source_size - b[measured]))))
     else:
         required_scale = base_scale * 100
     scale = min(required_scale * 1.001, base_scale * settings.max_zoom)
@@ -76,11 +80,16 @@ def build_plan(info: VideoInfo, track: TrackResult, settings: Settings) -> Rende
     desired_translation = a - scale * b
     minimum_translation = dest_size - source_size * scale
     translation = np.clip(desired_translation, minimum_translation, 0)
-    limited = int(np.count_nonzero(np.max(np.abs(translation - desired_translation), axis=1) > 0.5))
+    limited = int(np.count_nonzero((np.max(np.abs(translation - desired_translation), axis=1) > 0.5) & measured))
     matrices = np.zeros((track.count, 2, 3), dtype=np.float64)
     matrices[:, 0, 0] = scale
     matrices[:, 1, 1] = scale
     matrices[:, :, 2] = translation
+    # Unselected frames use a centered source image at the output aspect/size;
+    # they are not locked to the target or affected by its safety zoom.
+    matrices[~measured, 0, 0] = base_scale
+    matrices[~measured, 1, 1] = base_scale
+    matrices[~measured, :, 2] = (dest_size - source_size * base_scale) / 2
     return RenderPlan(width, height, matrices, scale / base_scale,
                       required_scale / base_scale, limited)
 

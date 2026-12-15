@@ -18,13 +18,16 @@ def crop_measured_result(result, start, end, settings, anchors):
     for name,default in (('perspective',False),('smoothness',3),('adaptive_reference',False),('planar_region',False)):
         if result.performance.get(name,default)!=getattr(settings,name):return None
     part = slice(start-result.start, end-result.start+1)
-    if not computed_mask(result)[part].all():
-        return None
     if (start,end)==(result.start,result.end) and result.performance.get('complete',True):
         return result
+    if not computed_mask(result)[part].all():
+        return None
     performance=deepcopy(result.performance)
-    for key in ('tracking_pause','computed_frames'):
+    for key in ('tracking_pause','computed_frames','sparse_sections'):
         performance.pop(key,None)
+    if performance.get('tracking_sections'):
+        from .section_workflow import active_sections
+        performance['tracking_sections'] = active_sections(performance['tracking_sections'], start, end)
     performance.update(complete=True,trimmed_from=[result.start,result.end],
                        statistics_scope='original tracking run; retained measured samples only')
     cropped=replace(result,start=start,end=end,positions=result.positions[part].copy(),

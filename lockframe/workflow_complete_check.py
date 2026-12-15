@@ -55,6 +55,7 @@ def exercise_workspace(window,info,folder):
     from .curve_preset_ui import PresetPicker
     from .workspace_autosave import recover_workspace,_manifest
     from .review_records import collect_issues
+    from .ad_workspace import _filter_clips
     from .tracking_pause import TrackingPaused
     from .v072_check import activate,wait_job
     folder=Path(folder);n=min(24,info.frames);anchor=(.25,.25,.5,.5)
@@ -98,10 +99,15 @@ def exercise_workspace(window,info,folder):
     # Issue navigation crosses clips, without changing measured points.
     window._open_review_workbench();review=window._review_dialog
     assert len(review.rows)==2
+    _filter_clips(window,'review')
+    assert all(not window._thumbnail_items[clip.id].isHidden() for clip in window.clips)
     window._review_locate(review.rows[0]);wait_for(lambda:window.active_clip_id==window.clips[0].id and not window.busy)
     wait_for(lambda:window.frame_index==3)
     assert window._retime_clock=='source'
     review.table.selectRow(0);review.set_checked(True)
+    assert window._thumbnail_items[window.clips[0].id].isHidden()
+    assert not window._thumbnail_items[window.clips[1].id].isHidden()
+    _filter_clips(window,'all')
     wait_for(lambda:window._autosave.worker is None)
     assert window.clips[0].review_marks and window.track.states[3]=='tracked'
     project=folder/'人工复核.lockframe';window._stash_clip();current=window._clip()

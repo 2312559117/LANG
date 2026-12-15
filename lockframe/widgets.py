@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 
-import cv2
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPolygonF, QPainterPath
@@ -12,8 +11,10 @@ from .theme import CANVAS
 
 
 def qimage(frame):
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    return QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888).copy()
+    # OpenCV already owns BGR pixels. Take one independent Qt copy without
+    # converting both full-resolution monitors through temporary RGB arrays.
+    bgr = np.ascontiguousarray(frame)
+    return QImage(bgr.data, bgr.shape[1], bgr.shape[0], bgr.strides[0], QImage.Format.Format_BGR888).copy()
 
 
 class PreviewCanvas(QWidget):

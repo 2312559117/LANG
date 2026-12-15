@@ -208,6 +208,9 @@ class RetimeMixin:
                 audio=strategy['reason'] or strategy['policy']
             self.audio_policy_label.setText(codec+' · '+audio)
             self.export_audio_hint.setText('从原片渲染；'+audio+'。')
+            if hasattr(self,'output_summary'):
+                self.output_summary.setText(codec+' · '+audio)
+                self.output_summary.setToolTip(codec+' · '+audio)
         if self.info and self._retime_config.get('enabled'):
             values=self._retime_map();start,end=self._retime_range()
             self._retime_output_step=min(self._retime_output_step,len(values)-1)
@@ -249,7 +252,9 @@ class RetimeMixin:
         if not self._retime_active() or self.busy or self.timer.isActive() or self._clip_preview.running:return
         start,_=self._retime_range();value=float(self._retime_map()[self._retime_output_step]);left=int(np.floor(value))
         if value-left<1e-6:return
-        boundaries={int(s['start']) for s in self.track.performance.get('tracking_sections',[])[1:]} if self.track else set()
+        boundaries={int(s['start']) for s in self.track.performance.get('tracking_sections',[]) if int(s['start']) > self.track.start} if self.track else set()
+        if self.track:
+            boundaries.update(int(s['end'])+1 for s in self.track.performance.get('tracking_sections',[]) if int(s['end']) < self.track.end)
         if start+left+1 in boundaries:
             self.preview_note.setText(self.preview_note.text()+' · 独立分段边界：显示最近源帧，不跨目标合成')
             return
@@ -260,6 +265,7 @@ class RetimeMixin:
         if token!=self._retime_preview.wanted or self.timer.isActive() or not self._retime_active():return
         if image is not None:self.canvas.processed_image=qimage(image);self.canvas.update()
         self.preview_note.setText(self.preview_note.text()+' · '+message)
+        self.preview_note.setToolTip(self.preview_note.text())
 
     def _clip_preview_key(self):
         from .tracking_pause import is_complete
@@ -287,10 +293,13 @@ class RetimeMixin:
         first=self._retime_output_step;mapping=self._retime_map()
         stop=min(len(mapping),first+max(1,round(self.info.fps*3)))
         self._retime_debounce.stop();self._retime_preview.invalidate()
+        self._proxy_warmup.interrupt()
         service.prepare(key,self.info,self.track,self.settings(),mapping[first:stop],first)
 
     def _clip_preview_changed(self):
         self._update_clip_preview_ui()
+        if not self._clip_preview.running:
+            self._proxy_warmup.schedule()
         if self._clip_preview.cache is not None and not self.timer.isActive() and not self.busy:
             self._show_current()
 
@@ -302,4 +311,5 @@ class RetimeMixin:
         first,last=service.cache['first'],service.cache['last']
         self._seek_output(first);self._retime_play_range=(first,last)
         self._retime_play_first=first;self._play_started=time.monotonic()
+        self._proxy_warmup.interrupt()
         self.timer.start();self._show_current()

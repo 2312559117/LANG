@@ -82,13 +82,16 @@ class MediaOverview:
     has_audio: bool
     video_error: str = ''
     audio_error: str = ''
+    complete: bool = True
 
 
 class WorkCancel:
-    def __init__(self):
+    def __init__(self, tiles=None):
+        self.tiles = tiles
         self.event = threading.Event()
         self._lock = threading.Lock()
         self._process = None
+        self.partial_callback = None
 
     def check(self):
         if self.event.is_set():
@@ -109,6 +112,11 @@ class WorkCancel:
                 except OSError:
                     pass
 
+    def publish_partial(self, images):
+        self.check()
+        if self.partial_callback is not None:
+            self.partial_callback(images)
+
 
 def make_request(source, start, end, count=10, bins=1400, pixel_size=(320,120), *, include_audio=True):
     start = max(0, min(source.frames - 1, int(start)))
@@ -119,34 +127,135 @@ def make_request(source, start, end, count=10, bins=1400, pixel_size=(320,120), 
                            max(16,min(768,int(pixel_size[0]))),max(16,min(384,int(pixel_size[1]))),bool(include_audio))
 
 
-def read_film(request, cancel):
-    """Crop full-resolution originals before reducing to physical tile pixels."""
-    cancel.check()
-    capture = cv2.VideoCapture(request.source.path)
+def _open_original(path):
+    # Leave decoder capacity for the interactive preview. Older OpenCV builds
+    # and non-FFmpeg backends may reject this optional open-only parameter.
+    capture = None
+    threads = min(4, max(1, (os.cpu_count() or 4) // 2))
+    if hasattr(cv2, 'CAP_PROP_N_THREADS') and hasattr(cv2, 'CAP_FFMPEG'):
+        try:
+            capture = cv2.VideoCapture(path, cv2.CAP_FFMPEG,
+                                       [cv2.CAP_PROP_N_THREADS, threads])
+            if not capture.isOpened():
+                capture.release()
+                capture = None
+        except (TypeError, cv2.error):
+            capture = None
+    if capture is None:
+        capture = cv2.VideoCapture(path)
     if not capture.isOpened():
         capture.release()
         raise ValueError('无法读取视频胶片')
+    return capture
+
+
+def _tile(image, request):
+    """Crop original-resolution pixels before scaling to physical tile size."""
+    height, width = image.shape[:2]
+    ratio = request.tile_width / request.tile_height
+    if width / height > ratio:
+        crop = max(1, round(height * ratio))
+        left = (width - crop) // 2
+        image = image[:, left:left + crop]
+    else:
+        crop = max(1, round(width / ratio))
+        top = (height - crop) // 2
+        image = image[top:top + crop, :]
+    height, width = image.shape[:2]
+    scale = min(1., request.tile_width / width, request.tile_height / height)
+    image = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))),
+                       interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+
+class _FilmReader:
+    """Walk short gaps once, instead of seeking back to the same keyframe."""
+
+    def __init__(self, source):
+        self.capture = _open_original(source.path)
+        self.fps = source.fps
+        self.last = None
+        self.last_i = None
+        self.can_walk = (hasattr(cv2, 'CAP_PROP_FRAME_TYPE')
+                         and hasattr(self.capture, 'get') and hasattr(self.capture, 'grab'))
+
+    def _on_time(self, frame):
+        # With variable frame rates, unsupported timestamps, or an inexact
+        # seek, use the original time-based sampling path for this clip.
+        actual = self.capture.get(cv2.CAP_PROP_POS_MSEC) * self.fps / 1000
+        return abs(actual - frame) < .25
+
+    def _note_keyframe(self, frame, gap):
+        kind = self.capture.get(cv2.CAP_PROP_FRAME_TYPE)
+        if kind == ord('I'):
+            # Short GOP and intra-only sources generally benefit from seeking.
+            if self.last_i is not None and frame - self.last_i < gap * 2:
+                self.can_walk = False
+            self.last_i = frame
+        elif kind not in (ord('P'), ord('B')):
+            self.can_walk = False
+
+    def read(self, frame, cancel):
+        cap = self.capture
+        gap = frame - self.last if self.last is not None else 0
+        if self.can_walk and 0 < gap <= 96:
+            for index in range(self.last + 1, frame + 1):
+                cancel.check()
+                if not cap.grab() or not self._on_time(index):
+                    self.can_walk = False
+                    break
+                self._note_keyframe(index, gap)
+                if not self.can_walk:
+                    break
+            else:
+                ok, image = cap.retrieve()
+                if ok and image is not None:
+                    self.last = frame
+                    return image
+                self.can_walk = False
+        cancel.check()
+        if self.last is not None or frame != 0:
+            cap.set(cv2.CAP_PROP_POS_MSEC, frame / self.fps * 1000)
+            cancel.check()
+        ok, image = cap.read()
+        if not ok or image is None:
+            raise ValueError('无法读取视频胶片的源帧')
+        if self.can_walk:
+            self.can_walk = self._on_time(frame)
+            self._note_keyframe(frame, gap)
+        self.last = frame
+        return image
+
+
+def read_film(request, cancel):
+    """Reuse exact pixels after an interrupted scan or viewport change."""
+    cancel.check()
+    tiles = cancel.tiles
     images = []
+    reader = None
     try:
         for frame in request.film_frames:
             cancel.check()
-            capture.set(cv2.CAP_PROP_POS_MSEC, frame / request.source.fps * 1000)
-            ok, image = capture.read()
-            if not ok or image is None:
-                raise ValueError('无法读取视频胶片的源帧')
-            height, width = image.shape[:2]
-            ratio=request.tile_width/request.tile_height
-            if width/height>ratio:
-                crop=max(1,round(height*ratio));left=(width-crop)//2;image=image[:,left:left+crop]
+            key = (request.source.identity, frame, request.tile_width, request.tile_height)
+            if tiles is not None and key in tiles:
+                tiles.move_to_end(key)
+                tile = tiles[key]
             else:
-                crop=max(1,round(width/ratio));top=(height-crop)//2;image=image[top:top+crop,:]
-            height,width=image.shape[:2]
-            scale=min(1.,request.tile_width/width,request.tile_height/height)
-            image=cv2.resize(image,(max(1,round(width*scale)),max(1,round(height*scale))),interpolation=cv2.INTER_AREA)
-            images.append(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+                if reader is None:
+                    reader = _FilmReader(request.source)
+                tile = _tile(reader.read(frame, cancel), request)
+                if tiles is not None:
+                    tiles[key] = tile
+                    while len(tiles) > 32 or sum(t.nbytes for t in tiles.values()) > 8 * 1024 * 1024:
+                        tiles.popitem(last=False)
+            images.append(tile)
+            # Show early tiles without waiting for the entire video overview.
+            if len(images) in (1, 4, 8, 12) and len(images) < len(request.film_frames):
+                cancel.publish_partial(tuple(images))
         return tuple(images)
     finally:
-        capture.release()
+        if reader is not None:
+            reader.capture.release()
 
 
 def read_peaks(request, cancel, sample_rate=2000):
@@ -232,6 +341,7 @@ class TimelineMedia(QObject):
         self._wanted = None
         self._closed = self._busy = False
         self._memory = OrderedDict()
+        self._tiles = OrderedDict()  # Worker-only partial scans, bounded separately.
         self._thread = threading.Thread(target=self._run, name='timeline-media', daemon=True)
         self._thread.start()
 
@@ -331,12 +441,21 @@ class TimelineMedia(QObject):
                     return
                 request = self._pending
                 self._pending = None
-                token = WorkCancel()
+                token = WorkCancel(self._tiles)
                 self._active = token
             result = None
             try:
                 result = self._load(request)
                 if result is None:
+                    def publish(images):
+                        with self._condition:
+                            if self._closed or self._busy or token.event.is_set() or self._wanted != request.key:
+                                return
+                            partial = MediaOverview(request.key, request.source.identity, request.start,
+                                request.end, request.film_frames, images, np.empty(0, np.float32),
+                                request.source.has_audio, complete=False)
+                        self.ready.emit(partial)
+                    token.partial_callback = publish
                     result = build_overview(request, token)
                     token.check()
                     # Compression stays outside the control lock. Cache hits

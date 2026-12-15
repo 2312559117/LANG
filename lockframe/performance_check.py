@@ -60,6 +60,8 @@ def check_performance(folder):
         window._confirm_discard=lambda:True
         window.resize(1560,960);window.show();activate(window,[clip])
         window._tracking_paused(paused);window._sync_ui()
+        window._show_current();QApplication.processEvents()
+        assert window.preview_note.isVisible() and '疑似漂移' in window.preview_note.text()
         assert window.continue_button.isEnabled() and window.continue_button.text()=='确认并继续'
         with patch.object(window,'_start_tracking') as start:
             QTest.mouseClick(window.continue_button,Qt.MouseButton.LeftButton)
@@ -70,6 +72,8 @@ def check_performance(folder):
             previous=paused.result,pause_on_lost=True)
         assert is_complete(completed) and not completed.lost_frames and completed.states[6]=='manual'
         window._tracking_done(completed);window._sync_ui()
+        assert window.output_summary.text()==window.audio_policy_label.text()
+        assert '上限' in window.crop_label.text() and '受限' in window.crop_label.text()
         playback=check_playback_hotpath(window)
         positions=completed.positions.copy();anchors=deepcopy(window.anchors)
         slow=make_constant_speed(speed=.5);slow.update(optical_flow=True,flow_backend='dis')

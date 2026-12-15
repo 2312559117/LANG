@@ -46,7 +46,7 @@ def test_grid_rechecks_every_visible_cell_including_after_scroll(window,source,m
     activate(window,clips);window._set_clip_view_mode('grid')
     from PySide6.QtWidgets import QApplication
     QApplication.processEvents()
-    batches=[];monkeypatch.setattr(window._thumbnails,'recheck',lambda rows:batches.append({c.id for c in rows}))
+    batches=[];monkeypatch.setattr(window._thumbnails,'recheck',lambda rows, **kwargs:batches.append({c.id for c in rows}))
     def verify():
         window._refresh_visible_thumbnails()
         viewport=window.clip_list.viewport().rect()

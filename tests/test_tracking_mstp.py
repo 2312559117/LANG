@@ -5,7 +5,9 @@ import cv2
 import numpy as np
 import pytest
 
-from lockframe.reference_tracking import motion_features, persistent_motion, TRACKING_REVISION
+from lockframe.reference_tracking import (
+    motion_features, mstp_v2_center_correction, mstp_v2_crop, persistent_motion, TRACKING_REVISION,
+)
 from lockframe.tracking import FeatureTracker, track_video
 from lockframe.models import VideoInfo, file_fingerprint
 from lockframe.tracking_pause import TrackingPaused
@@ -85,6 +87,47 @@ def test_v2_reappearance_requires_independent_evidence_after_occlusion_gap(monke
     assert observation.state=='lost' and observation.confidence==0
 
 
+def test_v2_recenters_when_coherent_background_flow_pulls_roi_off_target():
+    rng = np.random.default_rng(53019)
+    background = cv2.GaussianBlur(rng.integers(15, 240, (240, 360), np.uint8), (3, 3), .58)
+    background[68:172, 125:245] = 108
+    target = cv2.GaussianBlur(rng.integers(25, 225, (40, 50), np.uint8), (3, 3), .65)
+
+    def target_frame(x):
+        return cv2.warpAffine(target, np.array([[1., 0., x], [0., 1., 100.]]), (360, 240),
+                              dst=background.copy(), borderMode=cv2.BORDER_TRANSPARENT)
+
+    tracker = FeatureTracker(target_frame(159.), [112., 60., 144., 120.])
+    errors = []
+    states = []
+    for index in range(1, 45):
+        x = 159 + index * .65
+        observation = tracker.step(target_frame(x))
+        errors.append(abs(observation.box[0] + observation.box[2] / 2 - (x + 25)))
+        states.append(observation.state)
+    assert max(errors) < 3.
+    assert errors[-1] < .5
+    assert "recovered" in states
+    assert "lost" not in states
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+def test_v2_center_correction_requires_unique_local_peak(repeated):
+    rng = np.random.default_rng(53329)
+    shape = (160, 17 if repeated else 270)
+    gray = rng.integers(15, 240, shape, np.uint8)
+    if repeated:
+        gray = np.tile(gray, (1, 16))
+    seed = np.array([80.5, 32.5, 112., 80.])
+    proposed = seed + [5., 0., 0., 0.]
+    correction = mstp_v2_center_correction(gray, proposed, mstp_v2_crop(gray, seed))
+    if repeated:
+        assert correction is None
+    else:
+        assert correction is not None
+        np.testing.assert_allclose(correction[0], seed, atol=.5)
+
+
 def test_measured_points_are_retained_only_for_the_accepted_pose():
     images,box=scene();tracker=FeatureTracker(images[0],box)
     ids=np.arange(len(tracker.points)); projected=tracker.points.copy()
@@ -149,6 +192,11 @@ def test_bidirectional_pause_resume_and_old_algorithm_invalidation(pipeline,monk
     fresh=track_video(info,anchors,0,17,threading.Event(),previous=expected)
     assert len(calls)==17 and fresh.performance['reused_frames']==0
     assert fresh.performance['tracking_revision']==TRACKING_REVISION
+
+    fresh.performance['reference_revision'] = 5
+    calls.clear()
+    verified = track_video(info, anchors, 0, 17, threading.Event(), previous=fresh)
+    assert len(calls) == 17 and verified.performance['reused_frames'] == 0
 
 
 def test_plain_v2_reads_source_while_planar_keeps_proxy(pipeline,monkeypatch):

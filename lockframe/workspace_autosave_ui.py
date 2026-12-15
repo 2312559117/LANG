@@ -4,7 +4,7 @@ import time,uuid
 from PySide6.QtCore import QObject,QTimer,Signal
 from PySide6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QListWidget,QPushButton,QLabel
 from .workspace_data import data_root
-from .workspace_autosave import freeze_clips,write_workspace,list_workspaces,remove_workspace,mark_workspace
+from .workspace_autosave import TrackEncodingCache,freeze_clips,write_workspace,list_workspaces,remove_workspace,mark_workspace
 from .workers import Job
 from .logging import get_logger
 
@@ -16,6 +16,7 @@ class WorkspaceAutosave(QObject):
         super().__init__(host);self.host=host
         self.root=Path(root) if root else data_root()/'workspace-recovery'
         self.folder=self.root/uuid.uuid4().hex;self.enabled=False;self.worker=None;self.pending=False
+        self._track_cache = TrackEncodingCache()
         self.message='自动保存待命';self.last_error=''
         self.timer=QTimer(self);self.timer.setInterval(15000);self.timer.timeout.connect(self.request)
 
@@ -26,13 +27,20 @@ class WorkspaceAutosave(QObject):
         if not force and self.host.timer.isActive():return False
         if self.worker:self.pending=True;return False
         try:
+            self._started = time.perf_counter()
             self.host._stash_clip();clips=freeze_clips(self.host.clips);view=self.host._workspace_view_snapshot()
         except Exception as error:self.failed(str(error));return False
-        self.worker=Job(write_workspace,clips,view,str(self.folder),parent=self,keep_partial=True)
+        self._snapshot_ms = (time.perf_counter() - self._started) * 1000
+        self.worker=Job(write_workspace,clips,view,str(self.folder),parent=self,keep_partial=True,
+                        track_cache=self._track_cache)
         self.worker.result.connect(self.done);self.worker.failed.connect(self.failed);self.worker.aborted.connect(self.aborted);self.worker.finished.connect(self.finished)
         self.message='正在自动保存…';self.changed.emit();self.worker.start();return True
 
     def done(self,value):
+        elapsed = (time.perf_counter() - self._started) * 1000
+        if value["saved"] or elapsed > 250:
+            get_logger("autosave").info("工作区自动保存 写入=%s 界面快照=%.1fms 总耗时=%.1fms",
+                                        value["saved"], self._snapshot_ms, elapsed)
         self.message='已自动保存 '+time.strftime('%H:%M:%S',time.localtime(value['time']));self.last_error='';self.changed.emit()
 
     def failed(self,message):

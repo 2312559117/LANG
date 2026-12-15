@@ -1,6 +1,5 @@
 """Sequential exports through the single renderer, with private queue snapshots."""
-from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import hashlib
 import pickle
@@ -50,7 +49,12 @@ def prepare_exports(clips, directory):
             reason = str(error)
         # Bytes are immutable. Arrays, dictionaries and settings remain isolated even
         # when the active clip is edited in place after this call.
-        snapshot = pickle.dumps(deepcopy(clip), protocol=5)
+        # A skipped row is never rendered and needs no copy of a potentially
+        # very large stale trajectory. Valid tasks still freeze the full state.
+        # Serialization itself freezes the arrays. Don't copy a second time
+        # or retain undo/continuation state that the renderer will never read.
+        snapshot = b"" if reason else pickle.dumps(
+            replace(clip, retrack_previous=None, tracking_resume=None), protocol=5)
         revision = hashlib.sha256(snapshot).hexdigest()
         audio = "保留首条音轨" if clip.info.has_audio else "无音轨"
         if clip.settings.retime.get('enabled') and clip.info.has_audio:
@@ -70,7 +74,8 @@ def validate_clip(clip):
         raise ValueError("尚未跟踪")
     if not clip.track.performance.get("complete", True):
         raise ValueError("跟踪已暂停，仍有未分析帧；请修正并继续跟踪后导出")
-    clip.track.validate(clip.info.frames)
+    # build_plan validates every track array, including each homography.
+    build_plan(clip.info, clip.track, clip.settings)
     if clip.track.performance.get("source_identity", source_identity(clip.info)) != source_identity(clip.info):
         raise ValueError("源文件身份与跟踪结果不匹配")
     if (clip.start, clip.end) != (clip.track.start, clip.track.end):
@@ -90,7 +95,6 @@ def validate_clip(clip):
             raise ValueError("跟踪参数与结果不匹配，请重新跟踪")
     if clip.track.lost_frames:
         raise ValueError(f"仍有 {len(clip.track.lost_frames)} 帧真实跟丢，请补关键帧")
-    build_plan(clip.info, clip.track, clip.settings)
     if clip.settings.retime.get('enabled'):
         from .time_remap_map import output_frame_map
         output_frame_map(clip.settings.retime,clip.track.count)

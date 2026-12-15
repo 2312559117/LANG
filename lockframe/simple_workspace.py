@@ -113,7 +113,7 @@ def resize_simple_workspace(w):
     progress.setMaximumHeight(16777215 if progress.expanded else 48 if compact else 70)
     w.sidebar_sections['tracking'].setFixedHeight((216 if compact else 254)+extra)
     w.sidebar_sections['lock'].setFixedHeight(166 if compact else 188)
-    w.sidebar_sections['export'].setFixedHeight(91)
+    w.sidebar_sections['export'].setFixedHeight(115)
     for key in ('tracking', 'lock'):
         box = w.sidebar_sections[key]
         box.layout().setContentsMargins(12, 7, 12, 7)
@@ -124,7 +124,7 @@ def resize_simple_workspace(w):
                            (w.continue_button, 28), (w.reset_tracking_button, 28)):
         button.setFixedHeight(height if compact else height+4)
     if w.plan is not None:
-        w.crop_label.setText(f'实际 {w.plan.zoom:.2f}× · 构图受限 {w.plan.limited_frames} 帧')
+        w.crop_label.setText(f'实际 {w.plan.zoom:.2f}× / 上限 {w.settings().max_zoom:.2f}× · 受限 {w.plan.limited_frames} 帧')
         w.crop_label.setToolTip(f'需要放大 {w.plan.required_zoom:.2f}×；上限 {w.settings().max_zoom:.2f}×；输出 {w.plan.width}×{w.plan.height}。')
     else:
         w.crop_label.setText('跟踪完成后显示实际放大')

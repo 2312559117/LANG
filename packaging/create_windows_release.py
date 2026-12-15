@@ -5,9 +5,9 @@ import sys
 import zipfile
 
 root = Path(sys.argv[1]).resolve()
-folder = root / 'TomatoTracker-0.7.36'
-target = root / 'TomatoTracker-0.7.36-Windows-x64.zip'
-if not (folder / 'TomatoTracker-0.7.36.exe').is_file():
+folder = root / 'TomatoTracker-0.7.42'
+target = root / 'TomatoTracker-0.7.42-Windows-x64.zip'
+if not (folder / 'TomatoTracker-0.7.42.exe').is_file():
     raise SystemExit('The built executable was not found')
 with zipfile.ZipFile(target, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=4, allowZip64=True) as archive:
     for path in sorted(folder.rglob('*')):

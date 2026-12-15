@@ -19,10 +19,11 @@ class ThumbnailQueue(QObject):
         self.decoder, self.entries, self.budget = decoder, entries, budget
         self._condition = threading.Condition()
         self._wanted, self._queue = {}, OrderedDict()
+        self._sent = {}  # Last queued file identity per live row, no image copies.
         self._cache, self._results = OrderedDict(), deque()
         self._running = self._thread = None
         self._closed = self._paused = False
-        self._stats = dict(decoded=0, cache_hits=0, failures=0, probes=0)
+        self._stats = dict(decoded=0, cache_hits=0, failures=0, probes=0, unchanged=0)
         self._timer = QTimer(self)
         self._timer.setInterval(20)
         self._timer.timeout.connect(self._poll)
@@ -43,18 +44,25 @@ class ThumbnailQueue(QObject):
             for clip in clips:
                 key=wanted[clip.id]
                 if self._wanted.get(clip.id)!=key:
-                    self._queue[clip.id]=(key,SimpleNamespace(info=replace(clip.info),start=clip.start,end=clip.end))
+                    self._queue[clip.id]=(key,SimpleNamespace(info=replace(clip.info),start=clip.start,end=clip.end),False)
+            for id in list(self._sent):
+                if self._wanted.get(id) != wanted.get(id):
+                    self._sent.pop(id)
             self._wanted=wanted
             self._start()
 
-    def recheck(self, clips):
-        """Visible rows get fresh file-stat validation, with all IO off the UI."""
+    def recheck(self, clips, *, changes_only=()):
+        """Revalidate visible files off the UI thread.
+
+        changes_only contains IDs whose current pixmap is already displayed.
+        New/rebuilt rows still receive a result, even on a cache hit.
+        """
         with self._condition:
             if self._closed:return
             for clip in reversed(clips):
                 key=self.key(clip)
                 if self._wanted.get(clip.id)!=key or self._running==(clip.id,key):continue
-                self._queue[clip.id]=(key,SimpleNamespace(info=replace(clip.info),start=clip.start,end=clip.end))
+                self._queue[clip.id]=(key,SimpleNamespace(info=replace(clip.info),start=clip.start,end=clip.end),clip.id in changes_only)
                 self._queue.move_to_end(clip.id,last=False)
             self._start()
 
@@ -73,15 +81,18 @@ class ThumbnailQueue(QObject):
             return stat.st_size,stat.st_mtime_ns
         except OSError as error:return ('unavailable',str(error))
 
-    def _read(self, key, clip):
+    def _read(self, id, key, clip, changes_only):
         source,proxy=self._stamp(clip.info.path),self._stamp(clip.info.proxy)
         cache_key=(key,source,proxy)
         with self._condition:
             self._stats['probes']+=1
+            if changes_only and self._sent.get(id) == cache_key:
+                self._stats['unchanged'] += 1
+                return None
             if cache_key in self._cache:
                 self._stats['cache_hits']+=1
                 value=self._cache.pop(cache_key);self._cache[cache_key]=value
-                return value
+                return cache_key, value
         try:
             if source[0]=='unavailable':raise ValueError('源文件无法访问')
             if clip.info.fingerprint and f'{source[0]}:{source[1]}'!=clip.info.fingerprint:
@@ -101,20 +112,26 @@ class ThumbnailQueue(QObject):
                 self._cache[cache_key]=value
                 while len(self._cache)>self.entries or sum(len(v[0]) for v in self._cache.values())>self.budget:
                     self._cache.popitem(last=False)
-        return value
+        return cache_key, value
 
     def _work(self):
         while True:
             with self._condition:
                 self._condition.wait_for(lambda:self._closed or (self._queue and not self._paused))
                 if self._closed:return
-                id,(key,clip)=self._queue.popitem(last=False)
+                id,(key,clip,changes_only)=self._queue.popitem(last=False)
                 self._running=(id,key)
-            jpeg,error=self._read(key,clip)
+            result=self._read(id,key,clip,changes_only)
             with self._condition:
                 self._condition.wait_for(lambda:self._closed or len(self._results)<16)
                 if self._closed:return
-                if self._wanted.get(id)==key:self._results.append((id,key,jpeg,error))
+                if result is not None and self._wanted.get(id)==key:
+                    stamp, (jpeg, error) = result
+                    self._results.append((id,key,jpeg,error))
+                    if error:
+                        self._sent.pop(id, None)
+                    else:
+                        self._sent[id] = stamp
                 self._running=None
 
     def _poll(self):
@@ -140,6 +157,6 @@ class ThumbnailQueue(QObject):
     def close(self):
         with self._condition:
             self._closed=True
-            self._queue.clear();self._wanted.clear();self._results.clear();self._cache.clear()
+            self._queue.clear();self._wanted.clear();self._results.clear();self._cache.clear();self._sent.clear()
             self._condition.notify_all()
         self._timer.stop()

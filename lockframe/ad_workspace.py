@@ -1,9 +1,9 @@
 """Approved A geometry / D palette, composed from the existing live controls."""
 import math
 
-from PySide6.QtCore import Qt,QSize
+from PySide6.QtCore import Qt,QSize,QSignalBlocker
 from PySide6.QtGui import QAction, QFont
-from PySide6.QtWidgets import (QApplication,QComboBox,QFrame,QHBoxLayout,QLabel,QMenu,
+from PySide6.QtWidgets import (QApplication,QComboBox,QFrame,QHBoxLayout,QLabel,QLineEdit,QMenu,
     QMenuBar,QPushButton,QSizePolicy,QSlider,QToolButton,QVBoxLayout,QWidget)
 
 from .ui_icons import icon
@@ -161,7 +161,13 @@ def install_ad_workspace(w):
     w.preview_head.setObjectName('adPreviewHead');w.preview_head.setFixedHeight(72)
     preview=w.central_preview;preview.setObjectName('adPreviewPanel');preview.setAttribute(Qt.WidgetAttribute.WA_StyledBackground,True)
     preview.layout().setContentsMargins(8,0,8,0);preview.layout().setSpacing(0)
-    w.preview_note.hide()
+    # Keep the current frame, preview quality and correction guidance visible.
+    # The label may be longer than the viewport, but must never force a wider window.
+    w.preview_note.setWordWrap(False)
+    w.preview_note.setMinimumWidth(0)
+    w.preview_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+    w.preview_note.setFixedHeight(22)
+    w.preview_note.show()
     w.preview_host.setObjectName('adMonitor')
     w.preview_host.layout().setContentsMargins(0,0,0,0)
     w.canvas.ad_style=True
@@ -178,13 +184,37 @@ def install_ad_workspace(w):
     w.select_all_clips.setText('全部');w.select_all_clips.setFixedHeight(37)
     w.select_all_clips.clicked.disconnect()
     filter_menu=QMenu(w.select_all_clips)
-    for title,mode in (('显示全部素材','all'),('仅显示待跟踪','pending'),('仅显示已完成','done')):
+    for title,mode in (('显示全部素材','all'),('仅显示待跟踪','pending'),('仅显示待复核','review'),('仅显示已完成','done')):
         filter_menu.addAction(title).triggered.connect(lambda checked=False,m=mode:_filter_clips(w,m))
-    filter_menu.addSeparator();filter_menu.addAction('全选素材').triggered.connect(w.clip_list.selectAll)
+    filter_menu.addSeparator();filter_menu.addAction('全选当前可见素材').triggered.connect(w._select_visible_clips)
     # Keep the original full-selection button behaviour. Filter is a secondary
     # context menu, so batch multi-select never turns into a destructive filter.
     w.select_all_clips.setMenu(filter_menu)
     w.select_all_clips.setToolTip('筛选素材；菜单可全选，Ctrl/Shift可多选')
+    # Shotcut-style direct access to list/tile views and a filename filter.
+    asset_bar=QWidget(materials.content)
+    asset_row=QHBoxLayout(asset_bar);asset_row.setContentsMargins(0,0,0,0);asset_row.setSpacing(4)
+    w.asset_search=QLineEdit();w.asset_search.setPlaceholderText('搜索素材');w.asset_search.setClearButtonEnabled(True)
+    w.asset_search.setToolTip('按文件名筛选；批量操作只针对可见的选中素材')
+    asset_row.addWidget(w.asset_search,1)
+    w.asset_view_buttons={}
+    for text,mode,title in (('列表','list','列表视图'),('网格','grid','缩略图网格')):
+        button=QToolButton();button.setText(text);button.setCheckable(True);button.setToolTip(title);button.setAccessibleName(title)
+        button.setStyleSheet('QToolButton {padding: 4px 7px; border: 1px solid #353330; border-radius: 3px; color: #c5beb6;} QToolButton:checked {background: #55402d; border-color: #e88c51; color: #fff0dc;} QToolButton:hover {border-color: #b98554;}')
+        button.clicked.connect(lambda checked=False,value=mode:w._set_clip_view_mode(value))
+        asset_row.addWidget(button);w.asset_view_buttons[mode]=button
+    w.asset_search.textChanged.connect(lambda text:_filter_clips(w,getattr(w,'_ad_filter_mode','all')))
+    materials.content.layout().insertWidget(1,asset_bar)
+    for mode,button in w.asset_view_buttons.items():button.setChecked(mode==getattr(w,'_clip_view_mode','list'))
+    selection_bar=QWidget(materials.content)
+    selection_row=QHBoxLayout(selection_bar);selection_row.setContentsMargins(0,0,0,0);selection_row.setSpacing(4)
+    w.asset_count=QLabel('显示 0/0 · 已选 0');w.asset_count.setObjectName('muted');selection_row.addWidget(w.asset_count,1)
+    w.asset_select_visible=QToolButton();w.asset_select_visible.setText('全选可见')
+    w.asset_select_visible.setToolTip('只选择当前筛选后可见的素材')
+    w.asset_select_visible.clicked.connect(w._select_visible_clips);selection_row.addWidget(w.asset_select_visible)
+    materials.content.layout().insertWidget(2,selection_bar)
+    w.clip_list.itemSelectionChanged.connect(w._update_asset_count)
+    w._update_asset_count()
     w.clip_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     w.materials_sidebar.setMinimumWidth(220);w.materials_sidebar.setMaximumWidth(900 if getattr(w, '_clip_view_mode', 'list')=='grid' else 360)
     w.task_sidebar.setMinimumWidth(260);w.task_sidebar.setMaximumWidth(360)
@@ -210,6 +240,11 @@ def install_ad_workspace(w):
     for button in (w.export_button,w.batch_export_button):button.setFixedHeight(36)
     export_layout=w.sidebar_sections['export'].content.layout()
     export_layout.removeWidget(w.export_button);export_layout.addWidget(w.export_button)
+    w.output_summary=QLabel('导入素材后显示输出声音策略')
+    w.output_summary.setObjectName('muted')
+    w.output_summary.setMinimumWidth(0)
+    w.output_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+    w.sidebar_sections['export'].layout().addWidget(w.output_summary)
     # Original transport controls remain reachable in secondary settings.
     timeline_layout=w.timeline_well.layout()
     transport_item=timeline_layout.takeAt(0)
@@ -253,16 +288,41 @@ def install_ad_workspace(w):
     ad_resize(w);ad_sync(w)
 
 
+def _clip_needs_review(clip):
+    if clip.track is None:
+        return False
+    if not clip.track.performance.get('complete', True):
+        return True
+    # A reviewed lost interval is still unresolved and must remain visible.
+    if clip.track.lost_frames:
+        return True
+    from .review_records import collect_issues
+    return any(not issue.historical and not issue.checked for issue in collect_issues([clip]))
+
+
+def _clip_matches_filter(w,clip,mode):
+    from pathlib import Path
+    text=w.asset_search.text().strip().casefold() if hasattr(w,'asset_search') else ''
+    if text and text not in Path(clip.info.path).name.casefold():
+        return False
+    if mode=='all':return True
+    if mode=='review':return _clip_needs_review(clip)
+    done=clip.result_current and not clip.track.lost_frames
+    return not ((mode=='done' and not done) or (mode=='pending' and done))
+
+
 def _filter_clips(w,mode):
-    from .regions import shape_matches,anchors_match
     w._ad_filter_mode=mode
+    blocker=QSignalBlocker(w.clip_list)
     for i,clip in enumerate(w.clips):
         if i<w.clip_list.count():
-            done=(clip.track is not None and (clip.start,clip.end)==(clip.track.start,clip.track.end) and clip.track.performance.get('complete',True)
-                  and not clip.track.lost_frames and shape_matches(clip.track,clip.settings)
-                  and anchors_match(clip.track,clip.anchors,clip.start,clip.end))
-            w.clip_list.item(i).setHidden(mode=='done' and not done or mode=='pending' and done)
-    w.select_all_clips.setText({'all':'全部','pending':'待跟踪','done':'已完成'}[mode])
+            item=w.clip_list.item(i)
+            hidden=not _clip_matches_filter(w,clip,mode)
+            if hidden and item.isSelected():item.setSelected(False)
+            item.setHidden(hidden)
+    del blocker
+    w.select_all_clips.setText({'all':'全部','pending':'待跟踪','review':'待复核','done':'已完成'}[mode])
+    if hasattr(w,'_update_asset_count'):w._update_asset_count()
 
 
 def ad_resize(w):
@@ -281,7 +341,7 @@ def ad_resize(w):
     progress.setMinimumHeight(50 if compact else 88);progress.setMaximumHeight(16777215 if progress.expanded else 50 if compact else 88)
     w.sidebar_sections['tracking'].setFixedHeight((248 if compact else 363)+extra)
     w.sidebar_sections['lock'].setFixedHeight(134 if compact else 173)
-    w.sidebar_sections['export'].setFixedHeight(91)
+    w.sidebar_sections['export'].setFixedHeight(115)
     for button,height in ((w.select_target_button,26),(w.tracking_combo,26),(w.track_button,30),
                           (w.pause_button,28),(w.continue_button,28),(w.reset_tracking_button,28)):
         button.setFixedHeight(height if compact else (30 if button in (w.select_target_button,w.tracking_combo) else 40 if button is w.track_button else 38))
@@ -303,6 +363,10 @@ def ad_sync(w, *, playback=False):
     # only change through the full UI sync (or when playback stops).
     if playback:return
     w.ad_export.setEnabled(w.export_button.isEnabled())
+    if hasattr(w,'output_summary'):
+        text=w.audio_policy_label.text() if w.info else '导入素材后显示输出声音策略'
+        w.output_summary.setText(text)
+        w.output_summary.setToolTip(text)
     w.pause_button.show();w.continue_button.show();w.track_button.show()
     w.track_button.setEnabled(w.track_button.isEnabled() and not w._paused_tracking)
     progress=w.tracking_progress_panel

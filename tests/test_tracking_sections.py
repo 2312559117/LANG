@@ -101,10 +101,8 @@ def test_joint_result_is_exact_concatenation_of_independent_section_runs(section
 
 
 @pytest.mark.parametrize("sections, message", [
-    ([{"start": 0, "end": 10}, {"start": 12, "end": 23}], "未覆盖"),
     ([{"start": 0, "end": 12}, {"start": 12, "end": 23}], "重叠"),
     ([{"start": 0, "end": 24}], "超出"),
-    ([{"start": 1, "end": 23}], "首尾"),
     ([{"start": True, "end": 23}], "无效"),
     ([{"start": 0, "end": 23.0}], "无效"),
 ])

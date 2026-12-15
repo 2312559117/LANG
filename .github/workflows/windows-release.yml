@@ -40,26 +40,30 @@ jobs:
           LOCKFRAME_LOG_DIR: ${{ runner.temp }}/tomato-logs
           LOCKFRAME_DATA_DIR: ${{ runner.temp }}/tomato-data
         run: |
+          $version = & .\.venv\Scripts\python.exe -c "from lockframe import __version__; print(__version__)"
+          if ($version -ne '0.7.42') { throw 'Source version does not match the release.' }
+          & .\.venv\Scripts\python.exe main.py --diagnostics-check (Join-Path $env:RUNNER_TEMP 'tomato-source-diagnostics')
+          if ($LASTEXITCODE -ne 0) { throw 'Source diagnostics check failed.' }
           $root = Split-Path -Parent $env:LOCKFRAME_FFMPEG_DIR
           $license = Join-Path $root 'LICENSE'
           $readme = Join-Path $root 'README.txt'
           $dist = Join-Path $env:RUNNER_TEMP 'tomato-release'
-          & .\build_windows.ps1 -FfmpegDirectory $env:LOCKFRAME_FFMPEG_DIR -FfmpegLicenseFile $license -FfmpegReadmeFile $readme -ReleaseName 'TomatoTracker-0.7.36' -DistPath $dist -WorkPath (Join-Path $env:RUNNER_TEMP 'tomato-build')
+          & .\build_windows.ps1 -FfmpegDirectory $env:LOCKFRAME_FFMPEG_DIR -FfmpegLicenseFile $license -FfmpegReadmeFile $readme -ReleaseName 'TomatoTracker-0.7.42' -DistPath $dist -WorkPath (Join-Path $env:RUNNER_TEMP 'tomato-build')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = Join-Path $dist 'TomatoTracker-0.7.36\TomatoTracker-0.7.36.exe'
+          $exe = Join-Path $dist 'TomatoTracker-0.7.42\TomatoTracker-0.7.42.exe'
           Remove-Item Env:LOCKFRAME_FFMPEG_DIR
-          foreach ($check in @('self','import','diagnostics')) {
+          foreach ($check in @('self','import','sections','diagnostics')) {
             $output = Join-Path $env:RUNNER_TEMP "tomato-check-$check"
             $process = Start-Process -FilePath $exe -ArgumentList @("--$check-check", ('"' + $output + '"')) -Wait -PassThru -WindowStyle Hidden
             if ($process.ExitCode -ne 0) { throw "$check self-check failed ($($process.ExitCode))" }
           }
           $usage = @'
-          番茄跟踪 v0.7.36 Windows 便携版
-          请完整解压文件夹，双击 TomatoTracker-0.7.36.exe 启动。
+          番茄跟踪 v0.7.42 Windows 便携版
+          请完整解压文件夹，双击 TomatoTracker-0.7.42.exe 启动。
           请保留 _internal 等全部文件。详情请查看 README.md 和许可文件。
           项目与问题反馈：https://github.com/2312559117/LANG
           '@
-          [IO.File]::WriteAllText((Join-Path $dist 'TomatoTracker-0.7.36\使用说明.txt'), $usage, [Text.Encoding]::UTF8)
+          [IO.File]::WriteAllText((Join-Path $dist 'TomatoTracker-0.7.42\使用说明.txt'), $usage, [Text.Encoding]::UTF8)
           .\.venv\Scripts\python.exe packaging\create_windows_release.py $dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish release
@@ -68,16 +72,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release view v0.7.36 *> $null
-          if ($LASTEXITCODE -eq 0) { throw 'Release v0.7.36 already exists; refusing to replace its assets.' }
+          gh release view v0.7.42 *> $null
+          if ($LASTEXITCODE -eq 0) { throw 'Release v0.7.42 already exists; refusing to replace its assets.' }
           $dist = Join-Path $env:RUNNER_TEMP 'tomato-release'
           $notes = Join-Path $env:RUNNER_TEMP 'tomato-release-notes.md'
           @'
-          Windows x64 便携版。下载 ZIP 并完整解压，再双击 `TomatoTracker-0.7.36.exe`；请保留 `_internal` 等全部文件。
+          **[下载 Windows x64 便携版](https://github.com/2312559117/LANG/releases/download/v0.7.42/TomatoTracker-0.7.42-Windows-x64.zip)**
 
-          程序通过合成素材基础、导入和诊断自检。复杂遮挡、长镜头与不同设备仍需实际验证。
+          完整解压到新文件夹，双击 `TomatoTracker-0.7.42.exe`。保留 `_internal` 文件夹，无需安装 Python。升级前请先保存工程。页面下方的 Source code 仅供开发使用。
 
-          附件提供 SHA-256 校验文件。第三方来源和许可见仓库和压缩包；部分参考其他软件研究实现的公开再分发权限仍待核实。
+          ### 从 v0.7.36 升级后有什么变化？
+
+          - 减少切换素材时重复保存轨迹的开销，空闲时预加载后续短片。
+          - 首次打开符合条件的新素材，在真实首帧出现后就可以用普通模式框选矩形或椭圆。完整预览准备好后即可跟踪。
+          - 更快生成时间线胶片，改进素材搜索、多选和批量导入。
+          - 独立分段只跟踪所选区间，未选区间保留原画。改进普通跟踪的漂移修正。
+          - 减少导出时编码等待，保留硬件加速与软件编码回退。帮助菜单可导出本地诊断包。
+
+          便携版通过基础、导入、独立分段和诊断自检。不同硬件和素材的速度会有差异，复杂遮挡和长镜头仍需实拍验证。
+
+          附件提供 SHA-256 校验文件。第三方来源及尚待核实的再分发事项见 [许可说明](https://github.com/2312559117/LANG/blob/v0.7.42/THIRD_PARTY_NOTICES.md)。
           '@ | Set-Content -LiteralPath $notes -Encoding utf8
-          gh release create v0.7.36 (Join-Path $dist 'TomatoTracker-0.7.36-Windows-x64.zip') (Join-Path $dist 'SHA256SUMS.txt') --target $env:GITHUB_SHA --title '番茄跟踪 v0.7.36 Windows 便携版' --notes-file $notes
+          gh release create v0.7.42 (Join-Path $dist 'TomatoTracker-0.7.42-Windows-x64.zip') (Join-Path $dist 'SHA256SUMS.txt') --target $env:GITHUB_SHA --title '番茄跟踪 v0.7.42 Windows 便携版' --notes-file $notes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

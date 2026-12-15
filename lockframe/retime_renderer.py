@@ -11,6 +11,7 @@ from pathlib import Path
 import os
 import re
 import subprocess
+from .video_pipe import open_raw_process
 import tempfile
 import uuid
 import time
@@ -141,7 +142,8 @@ def _render_attempt(info,track,settings,frame_map,store,plan,silent,cancel,progr
     else:options=encoder_options(encoder,settings.crf)
     warped=OrderedDict();fallbacks=[]
     timing=dict(warp_seconds=0.,synthesis_seconds=0.,encode_write_seconds=0.)
-    boundaries={int(s['start'])-track.start for s in track.performance.get('tracking_sections',[])[1:]}
+    boundaries={int(s['start'])-track.start for s in track.performance.get('tracking_sections',[]) if int(s['start']) > track.start}
+    boundaries.update(int(s['end'])-track.start+1 for s in track.performance.get('tracking_sections',[]) if int(s['end']) < track.end)
     def read(index):
         if index in warped:
             warped.move_to_end(index)
@@ -158,7 +160,7 @@ def _render_attempt(info,track,settings,frame_map,store,plan,silent,cancel,progr
     status={}
     try:
         with encode_log.open('wb') as errors:
-            process=subprocess.Popen([find_tool('ffmpeg'),'-hide_banner','-loglevel','error','-nostdin','-y',
+            process=open_raw_process([find_tool('ffmpeg'),'-hide_banner','-loglevel','error','-nostdin','-y',
                 '-f','rawvideo','-pix_fmt',pixel_format,'-s',f'{plan.width}x{plan.height}',
                 '-r',fps_text(info.fps),'-i','pipe:0','-an',*options,*_metadata_args(info,metadata),
                 '-pix_fmt',pixel_format,'-movflags','+faststart',str(silent)],

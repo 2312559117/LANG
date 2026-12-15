@@ -38,7 +38,7 @@ from .theme import STYLE
 from .branding import application_icon, brand_pixmap
 from .workspace_ui import AssetStatusBar, SectionNavigator, SidebarSection, ReferenceStep, ClipDelegate
 from .progress_ui import TrackingProgressPanel
-from .tracking_pause import TrackingPaused, computed_mask, is_complete
+from .tracking_pause import TrackingPaused, computed_mask, frame_is_computed, is_complete, requested_frame_count
 from .timebar_ui import Timebar
 from .timebar_host import TimebarMixin
 from .region_host import RegionMixin
@@ -139,10 +139,13 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.setAcceptDrops(True)
         self.setStyleSheet(STYLE)
         self.timer = QTimer(self)
-        self.timer.setInterval(15)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.setInterval(8)
         self.timer.timeout.connect(self._play_tick)
         self._build_menu()
         self._build_ui()
+        from .quick_preview import QuickPreview
+        self._quick_preview = QuickPreview(self)
         self._ready = True
         self._sync_ui()
         self.hardware_monitor = HardwareMonitor(self)
@@ -1354,7 +1357,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             self.status_label.setText("已切换普通跟踪 · 保留关键帧，请重新跟踪")
 
     def _switch_preview(self, analysis_info):
-        reader = FrameReader(analysis_info.proxy)
+        reader = FrameReader(analysis_info.proxy, interactive=True)
         if self.reader:
             self.reader.close()
         self.reader = reader
@@ -1487,11 +1490,13 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         if not self._switching_clip:
             self._stash_clip()
         self._retrack_previous = None
+        reader = FrameReader(info.proxy, interactive=True)
         if self.reader:
             self.reader.close()
         self.info = info
         self._display_info = None
-        self._restore_retime({})
+        if not self._switching_clip:
+            self._restore_retime({})
         if not self.busy:
             self._header_value, self._header_state = None, "就绪"
             self.tracking_progress_panel.reset()
@@ -1499,7 +1504,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self._prepare_preview_pending = False
         self._preserve_preview_view = False
         self.canvas.reset_view()
-        self.reader = FrameReader(info.proxy)
+        self.reader = reader
         self.track = self.plan = None
         self.anchors = {}
         self.section_tracking, self.tracking_sections = False, []
@@ -1518,6 +1523,10 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
                                 f"{info.duration:.2f} 秒  ·  {info.frames} 帧  ·  {'含声音' if info.has_audio else '无声音'}")
         self.issue_list.clear()
         self.dirty = False
+        if self._switching_clip:
+            # Sequence activation restores the actual range, playhead, tracking
+            # and retime state together. Don't seek or paint a provisional frame.
+            return
         status = "视频已就绪，在原片画面上框选目标即可开始"
         if self._pending_demo:
             _, box = demo_frame(0)
@@ -1634,9 +1643,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         except Exception as error:
             self._stop_play()
             self.status_label.setText(str(error))
-        self.time_label.setText(f"{timestamp(index, self.info.fps)} / {timestamp(self.info.frames, self.info.fps)}  ·  {index + 1} 帧")
         self._update_strip()
-        self._tb_update_labels()
         if was_playing:
             stats = getattr(self, '_playback_stats', None)
             if stats is None:
@@ -1701,8 +1708,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             self._original_preview.clear()
         max_side = None if original is not None else 1280
         if (self.track and self.track.start <= self.frame_index <= self.track.end
-                and (self.track.performance.get("complete", True)
-                     or computed_mask(self.track)[self.frame_index - self.track.start])
+                and frame_is_computed(self.track, self.frame_index - self.track.start)
                 and not (self.frame_index in self.anchors and tuple(self.anchors[self.frame_index]) !=
                          tuple((self.track.anchors or {}).get(self.frame_index, ())))):
             index = self.frame_index - self.track.start
@@ -1717,11 +1723,27 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
                 processed = preview_frame(source_frame, self.info, self.plan, index, max_side=max_side)
             self.preview_note.setText("这一帧需要修正，请重新框选，再点击继续跟踪。" if state == "lost" else
                                        f"第 {self.frame_index + 1} 帧 · 匹配可信度 {confidence:.0%} · 可逐帧检查目标框是否贴合")
+        elif (self.track and is_complete(self.track) and self.track.start <= self.frame_index <= self.track.end
+              and not frame_is_computed(self.track, self.frame_index - self.track.start)):
+            if self.plan:
+                processed = preview_frame(source_frame, self.info, self.plan, self.frame_index-self.track.start, max_side=max_side)
+            self.preview_note.setText('未分段 · 不跟踪、不锁定；保留原画并按输出画幅适配')
         elif self.frame_index in self.anchors:
             box, confidence, state = self.anchors[self.frame_index], 1.0, "manual"
             self.preview_note.setText("关键帧已设置，开始跟踪后可查看稳定效果。")
         else:
             self.preview_note.setText("在原片上拖出目标框；跟偏时可在当前帧补一个关键帧。")
+        paused = self._paused_tracking
+        if paused and self.frame_index == paused.get('frame'):
+            from .tracking_pause import can_resume_without_edit
+            if paused.get('corrected'):
+                self.preview_note.setText('修正已记录 · 点击继续跟踪')
+            elif paused.get('reason') == 'review':
+                self.preview_note.setText('疑似漂移 · 跟偏请重新框选；目标正确可确认并继续')
+            elif can_resume_without_edit(paused):
+                self.preview_note.setText('已暂停检查 · 可重新框选或直接继续')
+            else:
+                self.preview_note.setText('真实跟丢 · 请在左侧原片重新框选，再点击继续跟踪')
         self.canvas.target = (self.target_x_spin.value() / 100, self.target_y_spin.value() / 100)
         quality = "原片高清" if original is not None else "流畅代理"
         quality += f" · 左 {source_frame.shape[1]}×{source_frame.shape[0]}"
@@ -1750,6 +1772,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             from .ad_workspace import ad_sync
             ad_sync(self, playback=self.timer.isActive())
         self._retime_show_current()
+        self.preview_note.setToolTip(self.preview_note.text())
         if not self.busy:self._refresh_drift_warning()
 
     def _original_preview_ready(self, token):
@@ -1852,6 +1875,8 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
     def _toggle_play(self):
         if not self.info or self.busy:
             return
+        if not self.timer.isActive():
+            self._proxy_warmup.interrupt()
         if self._retime_toggle_play():return
         if self.timer.isActive():
             self._stop_play()
@@ -1882,6 +1907,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             self.play_button.setText("播放")
         if playing and not self.busy and self.info:
             self._show_current()
+            self._proxy_warmup.schedule()
 
     def _play_tick(self):
         if self._retime_tick():return
@@ -2038,7 +2064,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.canvas.mode = "source"
         self._seek(paused.frame)
         self._refresh_issues()
-        self.status_label.setText(f"已暂停在第 {paused.frame + 1} 帧 · 已分析 {paused.done_count}/{paused.result.count} 帧。重新框选目标后点击继续跟踪。")
+        self.status_label.setText(f"已暂停在第 {paused.frame + 1} 帧 · 已分析 {paused.done_count}/{requested_frame_count(paused.result)} 帧。重新框选目标后点击继续跟踪。")
         if paused.reason=='review':
             self.status_label.setText(f'第 {paused.frame+1} 帧疑似漂移，未判为跟丢。请检查：跟偏则重新框选；目标正确可点“确认并继续”。')
         elif paused.reason=='manual':
@@ -2121,7 +2147,8 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             self.track = result
             self._restore_pause_context(result)
             self._refresh_issues()
-            self._show_current()
+            if not self._switching_clip:
+                self._show_current()
             return
         self._paused_tracking = None
         self._paused_by_clip.pop(self.active_clip_id, None)
@@ -2139,8 +2166,9 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.track_button.setText("重新跟踪")
         self._refresh_issues()
         self._rebuild_plan()
-        self._show_current()
-        self._update_strip()
+        if not self._switching_clip:
+            self._show_current()
+            self._update_strip()
         if result.lost_frames:
             self.marker_tabs.setCurrentIndex(1)
             self.status_label.setText(f"跟踪完成 · {len(result.lost_frames)} 帧待修正，已暂停导出；点击左侧问题位置补关键帧")
@@ -2165,8 +2193,10 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         measured = int(computed_mask(self.track).sum())
         valid = measured - len(lost)
         mode_name = "精准跟踪" if self.track.tracking_mode == "precision" else "普通跟踪"
-        self.summary_label.setText(f"{mode_name} · 有效匹配 {valid} / {self.track.count} 帧\n"
-                                   f"{len(lost)} 帧待修正 · 未分析 {self.track.count - measured} 帧 · {len(self.anchors)} 个关键帧")
+        requested = requested_frame_count(self.track)
+        skipped = self.track.count - requested
+        self.summary_label.setText(f"{mode_name} · 有效匹配 {valid} / {requested} 帧\n"
+                                   f"{len(lost)} 帧待修正 · 待分析 {requested - measured} 帧 · 跳过 {skipped} 帧 · {len(self.anchors)} 个关键帧")
         groups = []
         for frame in lost:
             if groups and frame == groups[-1][1] + 1:
@@ -2204,17 +2234,20 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.issue_list.addItem(item)
 
-    def _job(self, function, args, callback, message, **kwargs):
+    def _job(self, function, args, callback, message, *, preparing_clip=False, **kwargs):
         get_logger('job').info('任务开始 function=%s args_count=%d', getattr(function,'__name__',type(function).__name__),len(args))
+        if not preparing_clip:
+            self._proxy_warmup.interrupt()
         self._progress_log_time=0.
         self._tracking_active = function is track_video
-        self._job_kind = "tracking" if self._tracking_active else "other"
+        self._job_kind = "clip-preview" if preparing_clip else ("tracking" if self._tracking_active else "other")
+        self._clip_preview_message = message if preparing_clip else ""
         self._job_outcome = None
         self._import_feedback = None
         self._cancel_progress = None
         self._display_info = None
         self._header_value = 0.
-        self._header_state = "跟踪" if self._tracking_active else "处理中"
+        self._header_state = "准备预览" if preparing_clip else ("跟踪" if self._tracking_active else "处理中")
         if function is track_video:
             self._begin_live_preview()
             kwargs["live_preview"] = self.live_preview_check.isChecked()
@@ -2227,7 +2260,6 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.cancel_button.setEnabled(True)
         self.progress.setValue(0)
         self.status_label.setText(message)
-        self._sync_ui()
         worker = Job(function, *args, parent=self, **kwargs)
         self.worker = worker
         self._sync_ui()
@@ -2257,6 +2289,8 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         worker.start()
 
     def _on_progress(self, value, message):
+        if self._job_kind == "clip-preview":
+            message = self._clip_preview_message
         now=time.monotonic()
         if now-getattr(self,'_progress_log_time',0.)>=10.:
             self._progress_log_time=now
@@ -2299,15 +2333,29 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             self.tracking_progress_panel.finish("cancelled", self.status_label.text())
 
     def _job_finished(self):
-        get_logger('job').info('任务线程结束 kind=%s outcome=%s',self._job_kind,self._job_outcome)
         worker = self.worker
+        next_id = getattr(self, "_activate_after_job", None)
+        provisional = None
+        if self._job_kind == "clip-preview":
+            if (self._quick_preview.dragging and next_id == self._clip_preview_target
+                    and worker is not None and not worker.cancel_event.is_set()):
+                # The final frame arriving mid-drag must not swallow mouse-up.
+                QTimer.singleShot(25, self._job_finished)
+                return
+            target = self._clip(next_id) if next_id and worker and not worker.cancel_event.is_set() else None
+            provisional = self._quick_preview.finish(target)
+            if target is None:
+                self._opening_id = None
+        get_logger('job').info('任务线程结束 kind=%s outcome=%s',self._job_kind,self._job_outcome)
         self.worker = None
         self.busy = False
         self._tracking_active = False
         self._display_info = None
         self._job_kind = None
+        self._clip_preview_target = None
         self._end_live_preview()
-        self._sync_ui()
+        if not next_id or self._close_pending:
+            self._sync_ui()
         if worker:
             worker.deleteLater()
         if self._close_pending:
@@ -2316,6 +2364,10 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         elif getattr(self, "_activate_after_job", None):
             clip_id, self._activate_after_job = self._activate_after_job, None
             self._activate_clip(clip_id)
+            if self.active_clip_id != clip_id and not self.busy:
+                self._sync_ui()
+            if provisional and self.active_clip_id == clip_id and not self.busy and self.frame_index == 0:
+                self._select_roi(provisional)
         elif self._prepare_preview_pending:
             self._prepare_preview_pending = False
             self._prepare_precision_preview()
@@ -2327,16 +2379,22 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self._import_feedback = None
         if feedback:self.status_label.setText(feedback)
         if not self.busy and not self._close_pending and self.info and self.isVisible():
-            self._show_current()
+            if not next_id or self.active_clip_id != next_id:
+                self._show_current()
+            self._proxy_warmup.schedule()
         if getattr(self,'_workspace_restore_pending',None):QTimer.singleShot(0,self._apply_restored_workspace_view)
         if hasattr(self,'_autosave'):QTimer.singleShot(0,lambda:self._autosave.request(force=True))
         if getattr(self,'_review_dialog',None) is not None and self._review_dialog.isVisible():self._review_dialog.refresh()
 
     def _cancel(self):
         self._queue_after_prepare = None
+        if self._job_kind == "clip-preview":
+            self._activate_after_job = None
         if self.worker:
             self._cancel_progress = self._header_value or 0.
             self.worker.cancel()
+            if self._job_kind == "clip-preview":
+                self._proxy_warmup.cancel_selection(self._clip_preview_target)
             self.cancel_button.setEnabled(False)
             self.status_label.setText("正在安全取消任务…")
 
@@ -2483,13 +2541,13 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             "软件按现状提供，不保证所有镜头均能自动跟踪成功。")
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls() and not self.busy:
+        if event.mimeData().hasUrls() and not self.busy and any(url.isLocalFile() for url in event.mimeData().urls()):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
         if not self.busy:
-            urls = event.mimeData().urls()
-            if urls and urls[0].isLocalFile():
+            urls = [url for url in event.mimeData().urls() if url.isLocalFile()]
+            if urls:
                 path = urls[0].toLocalFile()
                 if path.lower().endswith(".lockframe"):
                     try:
@@ -2499,7 +2557,8 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
                     except Exception as error:
                         self._error(str(error))
                 else:
-                    self._import_paths([url.toLocalFile() for url in urls if url.isLocalFile()])
+                    self._import_paths([url.toLocalFile() for url in urls])
+                event.acceptProposedAction()
 
     def closeEvent(self, event):
         diagnostics=getattr(self,'diagnostics_dialog',None)
@@ -2542,6 +2601,8 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             return
         self._workspace_close_approved=True
         self._stop_play()
+        if not self._proxy_warmup.close():
+            self.setEnabled(False);QTimer.singleShot(80,self.close);event.ignore();return
         if hasattr(self,'_autosave'):
             if not self._workspace_close_saved:
                 self._workspace_close_saved=True;self._autosave.request(force=True)
@@ -2550,6 +2611,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         if self.reader:
             self.reader.close()
         self._original_preview.close()
+        self._quick_preview.loader.close()
         self._retime_debounce.stop()
         self._retime_preview.close()
         if hasattr(self.strip, 'close_media'):
