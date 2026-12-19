@@ -30,6 +30,7 @@ from .live_preview_ui import LivePreviewMixin
 from .quality import STAGES, parse_phase, phase_progress
 from .trim import TrimDialog
 from .performance import ComputeOptions, cache_budget
+from . import resource_policy as policy
 from .hardware_monitor import HardwareMonitor
 from .logging import configure_logging, get_logger, log_folder
 
@@ -132,6 +133,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.preferences.remove("ai")
         self.preferences.sync()
         configure_cache_preferences(self.preferences)
+        policy.set_unlocked(str(self.preferences.value("high_performance", True)).lower() in {"true", "1"})
         self.setWindowTitle("番茄跟踪")
         self.setWindowIcon(application_icon())
         self.resize(1586, 992)
@@ -402,7 +404,13 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
              ("区域形状与数值微调…", lambda: self._open_settings(2)),
              ("硬件、缓存与分段续跑…", lambda: self._open_settings(3))))
         from PySide6.QtGui import QActionGroup
-        review_menu=self.sidebar_sections['tracking'].more_button.menu().addMenu('疑似漂移复核')
+        tracking_menu = self.sidebar_sections['tracking'].more_button.menu()
+        self.tracking_guard_action = tracking_menu.addAction("增强防漂移")
+        self.tracking_guard_action.setCheckable(True)
+        self.tracking_guard_action.setChecked(self.tracking_guard_check.isChecked())
+        self.tracking_guard_action.toggled.connect(self.tracking_guard_check.setChecked)
+        self.tracking_guard_check.toggled.connect(self.tracking_guard_action.setChecked)
+        review_menu=tracking_menu.addMenu('疑似漂移复核')
         self._drift_review_group=QActionGroup(self);self._drift_review_group.setExclusive(True)
         self._drift_review_actions=[]
         for i in range(self.drift_review_combo.count()):
@@ -585,6 +593,14 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.segment_frames.setSuffix(" 帧 / 段")
         self.segment_frames.valueChanged.connect(self._compute_changed)
         layout.addWidget(self.segment_frames)
+        self.tracking_guard_check = QCheckBox("增强防漂移")
+        self.tracking_guard_check.setChecked(True)
+        self.tracking_guard_check.setToolTip(
+            "普通跟踪的矩形和椭圆选区优先核对中心目标，支持缩放和遮挡后重捕获。"
+            "精准、透视、平面、自适应参考和多边形模式仅调整预警时长。"
+            "切换将保留选区，需要重新跟踪。")
+        self.tracking_guard_check.toggled.connect(self._guard_changed)
+        layout.addWidget(self.tracking_guard_check)
         self.drift_review_combo=QComboBox()
         for text,value in (('关闭疑似漂移复核','off'),('宽松 · 少打断','relaxed'),('标准 · 推荐','standard'),('严格 · 更早复核','strict')):
             self.drift_review_combo.addItem(text,value)
@@ -997,7 +1013,8 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
                         self.adaptive_reference_check.isChecked(), self.planar_region_check.isChecked(),
                         self.segmented_check.isChecked(), self.segment_frames.value(), self.mesh_compute_check.isChecked(),
                         self._polygon_points, retime=deepcopy(getattr(self,'_retime_config',{})),
-                        drift_review=self.drift_review_combo.currentData())
+                        drift_review=self.drift_review_combo.currentData(),
+                        tracking_guard=self.tracking_guard_check.isChecked())
 
     def _region_panel(self):
         page = QWidget()
@@ -1028,6 +1045,14 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 4, 0)
+        self.performance_switch = QCheckBox("高性能模式")
+        self.performance_switch.setChecked(policy.unlocked())
+        self.performance_switch.setToolTip("下次任务生效。关闭后恢复普通读帧和导入限制。")
+        self.performance_switch.toggled.connect(self._toggle_performance)
+        layout.addWidget(self.performance_switch)
+        self.performance_hint = label("", "muted", True)
+        layout.addWidget(self.performance_hint)
+        self._refresh_performance_hint()
         layout.addWidget(label("计算设备", "panelTitle"))
         self.acceleration_combo = QComboBox()
         for title, value in (("自动 · 推荐", "auto"), ("GPU 优先", "gpu"), ("仅 CPU · 兼容", "cpu")):
@@ -1035,15 +1060,22 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         layout.addWidget(self.acceleration_combo)
         layout.addWidget(label("系统内存预算上限"))
         self.memory_spin = QSpinBox()
-        self.memory_spin.setRange(20, 80)
+        self.memory_spin.setRange(20, policy.MAX_MEMORY_PERCENT)
+        self.memory_spin.setToolTip("整机内存预算，默认 80%。只按需缓存，内存不足时会回收。")
         self.memory_spin.setValue(80)
         self.memory_spin.setSuffix(" %")
         layout.addWidget(self.memory_spin)
         layout.addWidget(label("CPU 计算线程"))
         self.threads_spin = QSpinBox()
-        self.threads_spin.setRange(1, 64)
-        self.threads_spin.setValue(min(8, os.cpu_count() or 1))
-        layout.addWidget(self.threads_spin)
+        self.threads_spin.setRange(1, 256)
+        self.threads_spin.setValue(policy.default_threads())
+        self.threads_spin.setToolTip("当前素材的计算线程预算。并行时各任务分摊，实际使用不会超过本机可用逻辑处理器数。")
+        cpu_row = QHBoxLayout()
+        cpu_row.addWidget(self.threads_spin, 1)
+        self.use_all_threads = QPushButton(f"使用本机 {policy.cpu_count()} 线程")
+        self.use_all_threads.clicked.connect(lambda: self.threads_spin.setValue(policy.cpu_count()))
+        cpu_row.addWidget(self.use_all_threads)
+        layout.addLayout(cpu_row)
         self.planar_region_check = QCheckBox("平面区域跟踪 · 形状遮罩")
         self.planar_region_check.setChecked(
             str(self.preferences.value("planar_region", False)).lower() in {"true", "1"})
@@ -1068,9 +1100,8 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.clear_checkpoint_button = QPushButton("清除当前素材续跑缓存")
         self.clear_checkpoint_button.clicked.connect(self._clear_tracking_checkpoints)
         layout.addWidget(self.clear_checkpoint_button)
-        layout.addWidget(label("外观渐变时可开启；原始参考会持续校验，严重遮挡仍需补关键帧。", "muted", True))
-        layout.addWidget(label("内存按需缓存，接近预算时释放；系统和其他软件的占用无法强制限制。GPU 按任务需要使用，最高可用 100%，不设置负载上限。", "muted", True))
-        layout.addWidget(label("精准搜索使用 OpenCL；导出自动尝试硬件编码。不支持时回退 CPU。", "muted", True))
+        layout.addWidget(label("帧缓存按需分配，内存紧张时自动回收。预算包含系统和其他软件已用内存。", "muted", True))
+        layout.addWidget(label("普通跟踪使用 CPU 光流。精准搜索可用 OpenCL，导出可用硬件编码。GPU 按需工作，失败时自动回退 CPU。", "muted", True))
         divider(layout)
         self.hardware_details = label("正在读取本机硬件…", "muted", True)
         layout.addWidget(self.hardware_details)
@@ -1139,6 +1170,20 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.preferences.setValue("adaptive_reference", True)
         self._tracking_mode_changed()
 
+    def _refresh_performance_hint(self):
+        text = (f"反向跟踪按段读帧。智能并行在本机最多同时跟踪 {policy.local_slots()} 条，内存不足时自动减少。" if policy.unlocked()
+                else "普通读帧，批量跟踪可用逐条或两条并行。")
+        self.performance_hint.setText(text + " 并行方式在跟踪设置中选择。已保存素材沿用自己的线程与内存预算。")
+
+    def _toggle_performance(self, enabled):
+        policy.set_unlocked(enabled)
+        self.preferences.setValue("high_performance", enabled)
+        self._refresh_performance_hint()
+        self._refresh_queue_mode()
+        if not self.info:
+            self.threads_spin.setValue(policy.default_threads())
+        get_logger("performance").info("高性能模式=%s 可用逻辑处理器=%d", enabled, policy.cpu_count())
+
     def _compute_changed(self, *args):
         if self._ready:
             self.dirty = self.info is not None
@@ -1196,6 +1241,8 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.continue_button.setEnabled(bool(paused and (can_resume_without_edit(paused) or paused.get('reason')=='review')) and idle)
         self.continue_button.setText('确认并继续' if paused and paused.get('reason')=='review' and not paused.get('corrected') else '继续跟踪')
         self.continue_button.setToolTip('确认此帧目标框正确，将其作为人工关键帧继续；若跟偏，请先重新框选。' if paused and paused.get('reason')=='review' else '暂停检查可直接继续，也可重新框选修正。' if can_resume_without_edit(paused) else '修正暂停帧后继续跟踪')
+        self.tracking_guard_check.setEnabled(idle and not paused)
+        self.tracking_guard_action.setEnabled(idle and not paused)
         self.drift_review_combo.setEnabled(idle)
         for action in getattr(self,'_drift_review_actions',[]):action.setEnabled(idle)
         self.track_button.setVisible(paused is None)
@@ -1215,7 +1262,8 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         for control in (self.adaptive_reference_check, self.planar_region_check, self.planar_preset,
                         self.perspective_check, self.smoothness_combo):
             control.setEnabled(idle)
-        for control in (self.shape_combo, self.acceleration_combo, self.memory_spin, self.threads_spin):
+        for control in (self.shape_combo, self.acceleration_combo, self.memory_spin, self.threads_spin,
+                        self.performance_switch, self.use_all_threads):
             control.setEnabled(idle)
         for control in (*self.region_fields, self.region_apply):
             control.setEnabled(has_info and idle and self.canvas.box is not None)
@@ -1335,6 +1383,24 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.preview_zoom.blockSignals(True)
         self.preview_zoom.setValue(factor)
         self.preview_zoom.blockSignals(False)
+
+    def _guard_changed(self, enabled):
+        if not self._ready or self.busy or not self.info:
+            return
+        # Toggling the solver does not require reopening a 4K decoder.
+        self._stop_play()
+        self._tb_clear_history()
+        self.track = self.plan = self._retrack_previous = None
+        self.dirty = True
+        self._refresh_issues()
+        self._rebuild_plan()
+        self._show_current()
+        self._update_strip()
+        self._sync_ui()
+        self._stash_clip()
+        self._refresh_sequence()
+        state = "开启" if enabled else "关闭"
+        self.status_label.setText(f"增强防漂移已{state} · 已保留选区，请重新跟踪")
 
     def _tracking_mode_changed(self, *args):
         if not self._ready or self.busy:
@@ -1549,6 +1615,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
                 selected_mode = self.tracking_combo.currentData()
                 compatible = (payload.get("tracker_revision") in {2, 3, 4}
                               and raw and raw.get("tracking_mode", "normal") == selected_mode
+                              and raw.get("performance", {}).get("tracking_guard", False) is self.tracking_guard_check.isChecked()
                               and (payload.get("tracker_revision") >= 3 or selected_mode == "normal"))
                 if compatible:
                     restored = TrackResult(raw["start"], raw["end"], np.asarray(raw["positions"], dtype=float),
@@ -1592,6 +1659,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
                 self.status_label.setText("暂停工程已恢复；修正暂停帧后点击继续跟踪。未分析帧不能导出。")
 
     def _restore_settings(self, settings):
+        self.tracking_guard_check.setChecked(settings.tracking_guard)
         self.drift_review_combo.setCurrentIndex(self.drift_review_combo.findData(settings.drift_review))
         self._region_shape = settings.target_shape
         self._polygon_points = settings.polygon_points
@@ -1956,7 +2024,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
                   "正在精准跟踪，逐帧精细匹配…" if self.settings().tracking_mode == "precision"
                   else "正在跟踪目标…", mode=self.settings().tracking_mode,
                   resources=ComputeOptions(self.settings().acceleration, self.settings().memory_percent,
-                                           self.settings().compute_threads),
+                                           min(policy.cpu_count(), self.settings().compute_threads)),
                   shape=self.settings().target_shape,
                   polygon_points=self.settings().polygon_points,
                   perspective=self.settings().perspective,
@@ -1967,6 +2035,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
                   segment_frames=self.settings().segment_frames,
                   confidence_mesh=self.settings().confidence_mesh,
                   drift_review=self.settings().drift_review,
+                  tracking_guard=self.settings().tracking_guard,
                   pause_on_lost=self.auto_pause_check.isChecked(),
                   resume=self._paused_tracking.get("resume") if self._paused_tracking else None,
                   previous=self.track if self.track is not None else self._retrack_previous,
@@ -2158,7 +2227,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         performance = result.performance
         self.performance_label.setText(f"本次 {performance.get('fps', 0):.1f} 帧/秒\n"
                                        f"{performance.get('device') or 'CPU'}\n"
-                                       f"GPU 匹配 {performance.get('gpu_calls', 0)} 次\n"
+                                       f"计算线程 {performance.get('threads', '—')} · GPU 匹配 {performance.get('gpu_calls', 0)} 次\n"
                                        f"帧缓存峰值 {performance.get('cache_peak_mb', 0):.1f} MB\n"
                                        f"外观更新 {performance.get('adaptation_updates', 0)} 次")
         self.performance_label.setText(self.performance_label.text() + f"\n续跑复用 {performance.get('resumed_frames', 0)} 帧")

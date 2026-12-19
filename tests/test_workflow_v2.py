@@ -120,7 +120,9 @@ def test_apply_trim_limits_playback_and_requires_an_in_range_target(window, app)
     assert window.frame_index == 35 and not window.timer.isActive()
 
 
-def test_trim_to_tracking_to_actual_export_and_old_project_invalidation(window, app, clip_v2, tmp_path):
+@pytest.mark.parametrize("guard", [False, True])
+def test_trim_to_tracking_to_actual_export_and_old_project_invalidation(window, app, clip_v2, tmp_path, guard):
+    window.tracking_guard_check.setChecked(guard)
     errors = []
     window._error = errors.append
     window._apply_trim(12, 47)
@@ -135,7 +137,9 @@ def test_trim_to_tracking_to_actual_export_and_old_project_invalidation(window, 
     assert window.track is not None and not window.track.lost_frames
     assert (window.track.start, window.track.end, window.track.count) == (12, 47, 36)
     path = tmp_path / "仅保留选段.mp4"
-    export_video(clip_v2, window.track, Settings(), str(path), threading.Event())
+    assert window.track.performance["tracking_guard"] is guard
+    settings = Settings(tracking_guard=guard)
+    export_video(clip_v2, window.track, settings, str(path), threading.Event())
     exported = probe(str(path))
     assert abs(exported.duration - 1.2) < 0.05 and exported.has_audio
     capture = cv2.VideoCapture(str(path))
@@ -147,11 +151,11 @@ def test_trim_to_tracking_to_actual_export_and_old_project_invalidation(window, 
     ok_source, source = source_capture.read()
     source_capture.release()
     assert ok and ok_source
-    plan = build_plan(clip_v2, window.track, Settings())
+    plan = build_plan(clip_v2, window.track, settings)
     expected = cv2.warpAffine(source, plan.matrices[0], (plan.width, plan.height), borderMode=cv2.BORDER_REPLICATE)
     assert np.mean(np.abs(expected.astype(float) - actual.astype(float))) < 4
     project = tmp_path / "旧工程.lockframe"
-    save_project(str(project), clip_v2, Settings(), window.anchors, 12, 47, window.track)
+    save_project(str(project), clip_v2, settings, window.anchors, 12, 47, window.track)
     payload = read_project(str(project))
     payload.pop("tracker_revision")
     window._pending_project = payload

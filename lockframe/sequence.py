@@ -15,7 +15,8 @@ import numpy as np
 
 from .models import VideoInfo, Settings, TrackResult, file_fingerprint
 from .media import import_video, inspect_video, check_cancel, Cancelled
-from .performance import ComputeOptions
+from .performance import ComputeOptions, memory_status
+from . import resource_policy as policy
 from .tracking_pause import TrackingPaused
 
 
@@ -70,7 +71,7 @@ class Clip:
                 or not anchors_match(track, self.anchors, self.start, self.end)):
             return False
         for name, default in (("perspective", False), ("smoothness", 3),
-                              ("adaptive_reference", False), ("planar_region", False)):
+                              ("adaptive_reference", False), ("planar_region", False), ("tracking_guard", False)):
             if track.performance.get(name, default) != getattr(self.settings, name):
                 return False
         return True
@@ -168,7 +169,8 @@ def _import_metadata_parallel(paths, cancel, progress=None):
     if cancel.is_set():
         return []
     results = [None] * len(paths)
-    with ThreadPoolExecutor(max_workers=min(3, len(paths)), thread_name_prefix='tomato-import') as executor:
+    workers = policy.import_workers(len(paths), memory_status())
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='tomato-import') as executor:
         futures = {executor.submit(probe_one, index, path): index for index, path in enumerate(paths)}
         for future in as_completed(futures):
             results[futures[future]] = future.result()
@@ -316,7 +318,9 @@ _pause = None
 _pause_on_lost = False
 
 
-def _initialize(cancel, events, cache_directory, preview_enabled=False, pause=None, pause_on_lost=False):
+def _initialize(cancel, events, cache_directory, preview_enabled=False, pause=None, pause_on_lost=False,
+                high_performance=False):
+    policy.set_unlocked(high_performance)
     global _cancel, _events, _preview_enabled, _pause, _pause_on_lost
     _cancel, _events = cancel, events
     _preview_enabled = preview_enabled
@@ -350,7 +354,7 @@ def _track_clip(clip, workers):
     frame_event.last = 0.
     frame_event.complete_reported = False
     resources = ComputeOptions(settings.acceleration, settings.memory_percent,
-                               max(1, settings.compute_threads // workers), cache_divisor=workers)
+                               max(1, min(policy.cpu_count(), settings.compute_threads) // workers), cache_divisor=workers)
     try:
         from .section_workflow import tracking_ranges
         ranges = tracking_ranges(clip.section_tracking, clip.tracking_sections, clip.anchors, clip.start, clip.end)
@@ -364,7 +368,7 @@ def _track_clip(clip, workers):
                        previous=clip.track if clip.track is not None else clip.retrack_previous,
                        pause_on_lost=_pause_on_lost, pause_event=_pause,
                        resume=clip.tracking_resume,
-                       drift_review=settings.drift_review,
+                       drift_review=settings.drift_review, tracking_guard=settings.tracking_guard,
                        **({"tracking_sections": ranges} if ranges else {}),
                        **({"on_frame": frame_event} if _preview_enabled else {}))
     except TrackingPaused as paused:
@@ -381,8 +385,12 @@ def _track_clip(clip, workers):
 def run_queue(clips, workers, cancel, progress=None, item_done=None, cache_directory=None,
               on_frame=None, on_item_progress=None, pause_on_lost=False, pause_event=None):
     """Spawn isolated trackers; keep completed results on cancellation or item failure."""
-    if workers not in {1, 2}:
-        raise ValueError("同时运行数应为 1 或 2")
+    from .logging import get_logger
+    clips = list(clips)
+    requested = workers
+    workers = policy.parallelism(clips, requested, memory_status())
+    get_logger('queue').info('并行调度 高性能=%s 请求上限=%d 实际并行上限=%d 素材=%d',
+                             policy.unlocked(), requested, workers, len(clips))
     outcomes, pending, running = {}, list(clips), {}
     fractions = {clip.id: 0. for clip in clips}
     from .quality import STAGES, parse_phase
@@ -421,7 +429,7 @@ def run_queue(clips, workers, cancel, progress=None, item_done=None, cache_direc
     try:
         with ProcessPoolExecutor(max_workers=workers, mp_context=context, initializer=_initialize,
                                  initargs=(shared_cancel, events, cache_directory, on_frame is not None,
-                                           shared_pause, pause_on_lost)) as executor:
+                                           shared_pause, pause_on_lost, policy.unlocked())) as executor:
             while pending or running:
                 if pause_event is not None and pause_event.is_set():
                     shared_pause.set()

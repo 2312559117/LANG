@@ -15,7 +15,7 @@ from .models import Settings, TrackResult, VideoInfo, file_fingerprint
 from .stabilization import build_plan
 from .encoding import encoder_options, select_encoder, HardwareEncodingError
 from .logging import get_logger
-from .regions import shape_matches
+from .regions import shape_matches, guard_matches
 from .retime_frames import cancel_guard
 
 log = get_logger("export")
@@ -74,6 +74,8 @@ def export_video(info: VideoInfo, track: TrackResult, settings: Settings,
     if track is None or not track.performance.get("complete", True):
         raise ValueError("跟踪尚未完成，请修正并继续跟踪后导出")
     settings.validate()
+    if not guard_matches(track, settings):
+        raise ValueError("增强防漂移设置已改变，请重新跟踪")
     if not shape_matches(track, settings):
         raise ValueError("区域形状或顶点已修改，结果已过期，请重新跟踪")
     if settings.retime.get('enabled') or getattr(info,'hdr',False) or getattr(info,'bit_depth',8) > 8:

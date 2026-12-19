@@ -60,6 +60,7 @@ class Settings:
     # Version 2 is a new contract; retired time_remap fields remain inert.
     retime: dict = field(default_factory=dict)
     drift_review: str = 'off'
+    tracking_guard: bool = False  # Projects predating v0.7.44 retain their tracker.
 
     @classmethod
     def from_dict(cls, values):
@@ -76,6 +77,8 @@ class Settings:
         return cls(**values)
 
     def validate(self) -> None:
+        if type(self.tracking_guard) is not bool:
+            raise ValueError('无效的增强防漂移设置')
         if not isinstance(self.drift_review,str) or self.drift_review not in ('off','relaxed','standard','strict'):
             raise ValueError('未知的漂移复核灵敏度')
         from .time_remap_model import normalize_config
@@ -148,6 +151,8 @@ class TrackResult:
             raise ValueError("跟踪数据尺寸不正确")
         if self.confidence.shape != (n,) or len(self.states) != n:
             raise ValueError("跟踪数据长度不正确")
+        if type(self.performance.get('tracking_guard',False)) is not bool:
+            raise ValueError('无效的跟踪器标记')
         if self.performance.get('sparse_sections') and 'computed_frames' not in self.performance:
             raise ValueError('稀疏分段缺少实测位图')
         if 'computed_frames' in self.performance:

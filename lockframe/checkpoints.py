@@ -6,7 +6,8 @@ import uuid
 import numpy as np
 from .media import cache_root
 
-REVISION = 2
+REVISION = 2  # Preserve existing checkpoints for clips with guard disabled.
+GUARD_SCHEMA = 1
 
 
 def checkpoint_path(info, anchors, start, end, configuration):
@@ -118,6 +119,18 @@ def load_checkpoint(path, key, count):
             if any(type(tracker.get(name)) is not int or tracker[name] < 0
                    for name in tracker_counters):
                 return None
+            if "guard_schema" in tracker:
+                history = arrays.get("guard_history")
+                if (tracker["guard_schema"] != GUARD_SCHEMA or not tracker.get("mstrack_v2")
+                        or type(tracker.get("guard_stable")) is not int
+                        or not 0 <= tracker["guard_stable"] <= tracker["age"]
+                        or type(tracker.get("guard_cooldown")) is not int
+                        or not 0 <= tracker["guard_cooldown"] <= 4
+                        or history is None or history.dtype != np.uint8 or history.ndim != 2
+                        or min(history.shape) < 1 or max(history.shape) > 1920
+                        or history.shape != arrays["motion_reference"].shape
+                        or history.shape != arrays["motion_adaptive"].shape):
+                    return None
             if tracker.get("mstrack_v2"):
                 motion_required = ("motion_box", "motion_reference", "motion_adaptive")
                 if any(name not in arrays for name in motion_required):
@@ -156,6 +169,10 @@ def tracker_snapshot(tracker):
             if value is not None:
                 values["motion_" + name] = np.asarray(value).copy()
         metadata["motion_points_none"] = tracker._motion_points is None
+        if getattr(tracker, "guard", None) is not None:
+            values["guard_history"] = tracker.guard.history.copy()
+            metadata.update(guard_schema=GUARD_SCHEMA, guard_stable=tracker.guard.stable,
+                            guard_cooldown=tracker.guard.cooldown)
     return values, metadata
 
 
@@ -173,6 +190,10 @@ def restore_tracker(tracker, arrays, metadata, previous_gray):
         tracker._motion_points = (None if metadata.get("motion_points_none")
                                   else arrays["motion_points"].copy())
         tracker._motion_previous = tracker._motion_gray(previous_gray)
+        if getattr(tracker, "guard", None) is not None:
+            tracker.guard.history = arrays["guard_history"].copy()
+            tracker.guard.stable = metadata["guard_stable"]
+            tracker.guard.cooldown = metadata["guard_cooldown"]
     for name in ("age", "missing", "adaptation_updates", "fast_frames", "full_frames",
                  "replenishment_events", "quality_rejections", "scale_guards"):
         if hasattr(tracker, name):

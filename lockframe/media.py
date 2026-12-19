@@ -248,6 +248,9 @@ def set_cache_dir(preferences, path: str | None) -> None:
 
 def run_ffmpeg(args: list[str], cancel: threading.Event, duration: float = 0,
                progress=None, *, stall_timeout=None, low_priority=False) -> None:
+    from .resource_policy import unlocked
+
+    wait_for_exit = not low_priority and unlocked()
     with tempfile.TemporaryDirectory(prefix="lockframe-process-") as directory:
         progress_path = Path(directory) / "progress.txt"
         error_path = Path(directory) / "stderr.txt"
@@ -281,7 +284,15 @@ def run_ffmpeg(args: list[str], cancel: threading.Event, duration: float = 0,
                                 except ValueError:
                                     pass
                                 break
-                    cancel.wait(0.15)
+                    if wait_for_exit:
+                        # Wake as soon as FFmpeg exits, even for a very short proxy.
+                        # Bound pause, cancellation and watchdog latency during long jobs.
+                        try:
+                            process.wait(timeout=.05)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    else:
+                        cancel.wait(0.15)
                 check_cancel(cancel)
                 if process.returncode:
                     message = error_path.read_text(encoding="utf-8", errors="replace")[-1800:]
@@ -456,7 +467,7 @@ def prepare_precision_video(info: VideoInfo, cancel: threading.Event, progress=N
 
 
 class FrameReader:
-    def __init__(self, path: str, *, interactive=False):
+    def __init__(self, path: str, *, interactive=False, remember=True):
         # All-intra proxies don't need a full CPU-sized decode queue for one
         # seek. Keep the default backend for originals and analysis readers.
         self.capture = None
@@ -467,6 +478,9 @@ class FrameReader:
                 pass
         if self.capture is None or not self.capture.isOpened():
             self.capture = cv2.VideoCapture(path)
+        # Sequential analysis may already keep a gray cache. Avoid a second
+        # full BGR frame on that path, preserving repeat seeks for other readers.
+        self._remember = remember
         self.next_frame = 0
         self._last_frame = None
         if not self.capture.isOpened():
@@ -489,7 +503,7 @@ class FrameReader:
             self._last_frame = None
             raise ValueError(f"无法解码第 {index + 1} 帧")
         self.next_frame = index + 1
-        self._last_frame = frame.copy()
+        self._last_frame = frame.copy() if self._remember else None
         return frame
 
     def close(self):

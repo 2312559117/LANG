@@ -8,7 +8,9 @@
 
 Tomato Tracker is an experimental, locally operated video tracking and subject-locking tool for Windows. It supports manual correction, synchronized previews, batch processing and optional time remapping.
 
-**v0.7.42** 主要在 64 位 Windows 上开发和测试。视频在本地处理，无需上传素材。
+**[下载 Windows 版（含 EXE）](https://github.com/2312559117/LANG/releases/download/v0.7.44/TomatoTracker-0.7.44-Windows-x64.zip)**　·　[本次更新](docs/releases/v0.7.44.md)　·　[所有版本](https://github.com/2312559117/LANG/releases)
+
+当前版本 **v0.7.44**，适用于 64 位 Windows。视频在本地处理，无需上传素材。
 
 ![番茄跟踪工作区示例](docs/images/workspace-demo.png)
 
@@ -16,13 +18,25 @@ Tomato Tracker is an experimental, locally operated video tracking and subject-l
 
 ## 下载 Windows 便携版
 
-[下载番茄跟踪 v0.7.42（Windows x64）](https://github.com/2312559117/LANG/releases/download/v0.7.42/TomatoTracker-0.7.42-Windows-x64.zip) · [发行说明和校验文件](https://github.com/2312559117/LANG/releases/tag/v0.7.42)
+**[番茄跟踪 v0.7.44 · Windows x64 ZIP（含 EXE）](https://github.com/2312559117/LANG/releases/download/v0.7.44/TomatoTracker-0.7.44-Windows-x64.zip)** · [GitHub 发行页](https://github.com/2312559117/LANG/releases/tag/v0.7.44) · [SHA-256 校验文件](https://github.com/2312559117/LANG/releases/download/v0.7.44/SHA256SUMS.txt)
 
-把 ZIP **完整解压到一个新文件夹**，保留里面的 `_internal` 文件夹，双击 `TomatoTracker-0.7.42.exe` 即可使用，无需单独安装 Python。
+把 ZIP **完整解压到一个新文件夹**，保留里面的 `_internal` 文件夹，双击 `TomatoTracker-0.7.44.exe` 即可使用，无需单独安装 Python。页面上的「Code → Download ZIP」只提供源代码。
 
-从旧版升级时，建议先在旧版点「文件 → 保存素材序列…」，备份正在剪的项目并保留原视频。关闭旧版后，在新版用「文件 → 打开素材序列…」继续。已有的跟踪结果不会自动重算，想试试新版的普通跟踪修正效果，可以保留手动关键帧，选中那条素材重新跟踪。
+从旧版升级时，建议先用「文件 → 保存素材序列…」备份工程，保留原视频和旧版副本。关闭旧版后，在新版用「文件 → 打开素材序列…」继续。
 
-## 这次更新，用起来有什么变化？
+## v0.7.44 更新了什么？
+
+**镜头推近，车标框怎么跟着变大？** 在右侧「跟踪」标题旁的菜单里勾选 **增强防漂移**，选普通跟踪，用矩形或椭圆把车标放在框中心。软件会分别检查中心和外围的运动，用最初的选区核对目标，在证据足够时调整框的大小，减少被旁边格栅或背景带跑的情况。
+
+新工作区默认开启增强，旧工程沿用原算法。切换开关会保留选区和手动关键帧，需要重新跟踪该素材。精准、透视、平面区域、自适应参考和多边形模式启用增强时只调整预警时长。
+
+- **拍 60 帧视频时少被短暂波动打断。** 标准复核按持续时间判断。开启自动暂停后，真实跟丢仍会立即停下。关闭自动暂停可尝试在遮挡后重新找到目标，缺失的帧仍需修正。
+- **一次跟踪多条视频。** 进入「窗口 → 跟踪设置」选择智能并行，软件按处理器、内存余量和素材大小分配任务，最多同时跟踪 8 条。也能手动选择逐条或两条并行。导出继续逐条进行。
+- **性能与续跑。** 「窗口 → 性能与缓存」可以切换高性能模式。改进了批量读入素材信息和反向跟踪读帧，修复未修正便再次跟踪可能覆盖暂停状态的问题。
+
+[完整更新说明](docs/releases/v0.7.44.md) · [实拍与合成测试结果](VALIDATION.md)
+
+### 看素材时就能先框选
 
 连续剪一组绕车镜头时，可以边等预览边选目标。用普通跟踪打开新素材，看到「首帧预览 · 可在左侧提前框选目标」就能先用矩形或椭圆框住目标。等完整预览准备好，再点「开始跟踪」。
 

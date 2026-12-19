@@ -45,6 +45,10 @@ def shape_data(shape,points=()):
     return shape,validate_polygon(points) if shape=='polygon' else ()
 
 
+def guard_matches(result, settings):
+    return result is None or result.performance.get('tracking_guard', False) is settings.tracking_guard
+
+
 def shape_matches(result,settings):
     """Legacy results without shape provenance are rectangular, never polygonal."""
     if result is None:return True

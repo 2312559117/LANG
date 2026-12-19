@@ -27,6 +27,9 @@ def check_performance(folder):
     source=directory/'预渲染 中文.mp4';cancel=threading.Event()
     create_demo(str(source),frames=24,width=320,height=180)
     info=import_video(str(source),cancel);anchor=demo_frame(0,320,180)[1]
+    guarded=track_video(info,{0:anchor},0,23,cancel,tracking_guard=True,drift_review='standard')
+    assert guarded.performance['tracking_guard'] and guarded.performance['tracking_revision']=='guard-v1'
+    assert is_complete(guarded) and not guarded.lost_frames
     original=FeatureTracker.step;calls=[]
     def weak(self,gray):
         value=original(self,gray);calls.append(1)
@@ -57,9 +60,38 @@ def check_performance(folder):
     try:
         with patch.object(app,'QSettings',lambda *args:QSettings(str(directory/'prefs.ini'),QSettings.Format.IniFormat)):
             window=app.MainWindow()
+        assert window.settings().tracking_guard and window.tracking_guard_action.isChecked()
+        window.tracking_guard_action.trigger()
+        assert not window.settings().tracking_guard
+        window.tracking_guard_check.click()
+        assert window.settings().tracking_guard and window.tracking_guard_action.isChecked()
         window._confirm_discard=lambda:True
-        window.resize(1560,960);window.show();activate(window,[clip])
+        window.resize(1560,960);window.show()
+        from . import resource_policy as policy
+        menu = next(a.menu() for a in window.ad_menu.actions() if a.text() == '窗口')
+        next(a for a in menu.actions() if a.text() == '性能与缓存').trigger()
+        QApplication.processEvents()
+        assert window.settings_dialog.isVisible() and window.settings_tabs.currentIndex() == 3
+        assert window.performance_switch.isChecked() and window.performance_switch.isVisible()
+        assert window.threads_spin.value() == policy.cpu_count()
+        assert window.queue_mode.currentData() == policy.MAX_WORKERS
+        window.performance_switch.click()
+        assert not policy.unlocked() and window.queue_mode.currentData() == 1
+        assert window.threads_spin.value() == min(8, policy.cpu_count())
+        window.performance_switch.click()
+        assert policy.unlocked() and window.queue_mode.currentData() == policy.MAX_WORKERS
+        window.memory_spin.setValue(90)
+        window.threads_spin.setValue(1)
+        window.use_all_threads.click()
+        assert window.settings().memory_percent == 90
+        assert window.settings().compute_threads == policy.cpu_count()
+        window.settings_dialog.grab().save(str(directory / "performance-settings.png"))
+        window.settings_dialog.close()
+        activate(window,[clip])
+        assert not window.settings().tracking_guard and not window.tracking_guard_action.isChecked()
+        assert window.settings().compute_threads == 2 and window.settings().memory_percent == 80
         window._tracking_paused(paused);window._sync_ui()
+        assert not window.tracking_guard_action.isEnabled() and not window.tracking_guard_check.isEnabled()
         window._show_current();QApplication.processEvents()
         assert window.preview_note.isVisible() and '疑似漂移' in window.preview_note.text()
         assert window.continue_button.isEnabled() and window.continue_button.text()=='确认并继续'
@@ -107,7 +139,14 @@ def check_performance(folder):
         assert service.running and work is not None
         window._prepare_clip_preview();wait(lambda:not service.running)
         assert service.cache is None and not work.exists()
-        return dict(review_pauses_without_lost=True,unconfirmed_review_blocked=True,
+        assert window.tracking_guard_action.isEnabled()
+        reader = window.reader
+        window.tracking_guard_action.trigger()
+        assert window.settings().tracking_guard and window.track is None and window.plan is None
+        assert window.anchors == anchors and window.reader is reader and not window.export_button.isEnabled()
+        assert window._clip().settings.tracking_guard and window._clip().track is None
+        return dict(tracking_guard=True,performance_toggle=True, logical_cpus=policy.cpu_count(), stored_budgets_preserved=True,
+            review_pauses_without_lost=True,unconfirmed_review_blocked=True,
             explicit_confirmation_seed=True,confirmed_continue_complete=True,
             prerender_frames=payload['frames'],cached_playback=True,parameter_invalidation=True,
             cancellation_cleanup=True,tracking_unchanged=True,dual_preview=True,

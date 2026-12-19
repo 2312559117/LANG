@@ -21,13 +21,14 @@ def test_memory_budget_reserves_working_space_and_never_fills_machine():
     stats.update(used=14*gib, available=2*gib)
     assert perf.cache_budget(80, stats) == 0
     with pytest.raises(ValueError):
-        Settings(memory_percent=81).validate()
+        Settings(memory_percent=91).validate()
+    Settings(memory_percent=90).validate()
 
 
 def test_prefetch_order_cache_reuse_pressure_and_cancel(monkeypatch):
     reader = Mock()
     reader.read.side_effect = lambda i: np.full((40, 50, 3), i, np.uint8)
-    monkeypatch.setattr(perf, "FrameReader", lambda path: reader)
+    monkeypatch.setattr(perf, "FrameReader", lambda path, **kwargs: reader)
     memory = {"total": 2*1024**3, "used": 0, "available": 2*1024**3}
     monkeypatch.setattr(perf, "memory_status", lambda: memory)
     cancel = threading.Event()

@@ -30,7 +30,7 @@ def capture_state(window):
                             audio=info.has_audio,start=window.start_spin.value()-1,end=window.end_spin.value()-1)
         settings=window.settings()
         state['processing']={name:getattr(settings,name) for name in
-            ('tracking_mode','target_shape','acceleration','memory_percent','compute_threads','aspect','resolution')}
+            ('tracking_mode','tracking_guard','target_shape','acceleration','memory_percent','compute_threads','aspect','resolution')}
     protected=[p for c in window.clips for p in (c.info.path,c.info.proxy,c.project_path) if p]
     protected.extend(p for p in (window.project_path,window.sequence_path,window.last_export) if p)
     queue=getattr(window,'export_queue',None)

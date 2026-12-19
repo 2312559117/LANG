@@ -130,7 +130,7 @@ def install_ad_workspace(w):
                  ('时间轴显示帧号',lambda:w._tb_units(0)),('时间轴显示时间码',lambda:w._tb_units(1)))),
         ('播放',(('播放 / 暂停',w._toggle_play),('播放范围 / 关键帧',w._tb_menu))),
         ('跟踪',(('开始跟踪',w._start_tracking),('暂停修正',w._pause_tracking),('继续跟踪',w._continue_tracking))),
-        ('窗口',(('跟踪设置',lambda:w._open_settings(0)),('构图设置',lambda:w._open_settings(4)),('输出设置',lambda:w._open_settings(5))))):
+        ('窗口',(('跟踪设置',lambda:w._open_settings(0)),('性能与缓存',lambda:w._open_settings(3)),('构图设置',lambda:w._open_settings(4)),('输出设置',lambda:w._open_settings(5))))):
         dropdown=menu.addMenu(title)
         for text,callback in items:dropdown.addAction(text).triggered.connect(lambda checked=False,c=callback:c())
     help_menu=menu.addMenu("帮助");help_menu.addActions(help_actions)

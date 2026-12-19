@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 from .media import FrameReader, check_cancel
+from . import resource_policy as policy
 
 
 @dataclass(frozen=True)
@@ -30,12 +31,12 @@ class ComputeOptions:
     def validate(self):
         if self.acceleration not in {"auto", "gpu", "cpu"}:
             raise ValueError("未知的计算设备")
-        if not 20 <= self.memory_percent <= 80:
-            raise ValueError("内存上限应在 20%–80% 之间")
-        if not 1 <= self.threads <= 64:
-            raise ValueError("计算线程应在 1–64 之间")
-        if self.cache_divisor not in {1, 2}:
-            raise ValueError("缓存分配数应为 1 或 2")
+        if type(self.memory_percent) is not int or not 20 <= self.memory_percent <= policy.MAX_MEMORY_PERCENT:
+            raise ValueError(f"内存上限应在 20%–{policy.MAX_MEMORY_PERCENT}% 之间")
+        if type(self.threads) is not int or not 1 <= self.threads <= 256:
+            raise ValueError("计算线程应在 1–256 之间")
+        if type(self.cache_divisor) is not int or not 1 <= self.cache_divisor <= policy.MAX_WORKERS:
+            raise ValueError(f"缓存分配数应为 1 到 {policy.MAX_WORKERS}")
 
 
 def memory_status():
@@ -83,7 +84,9 @@ def compute_scope(options):
 class GrayFrameCache:
     """Decode lazily, reuse gray pixels for both directions, evict under pressure."""
     def __init__(self, path, options, cancel):
-        self.reader = FrameReader(path)
+        self.fast = policy.unlocked()
+        self.reader = FrameReader(path, remember=False) if self.fast else FrameReader(path)
+        self.frame_bytes = self.reverse_blocks = 0
         self.options, self.cancel = options, cancel
         self.capacity = cache_budget(options.memory_percent) // options.cache_divisor
         self.items = OrderedDict()
@@ -107,6 +110,7 @@ class GrayFrameCache:
             self.items.move_to_end(index)
             return self.items[index]
         frame = cv2.cvtColor(self.reader.read(index), cv2.COLOR_BGR2GRAY)
+        self.frame_bytes = frame.nbytes
         self.misses += 1
         if frame.nbytes <= self.capacity:
             self.items[index] = frame
@@ -125,6 +129,34 @@ class GrayFrameCache:
         self.items.clear()
         self.bytes = 0
 
+    def _ordered_frames(self, indices, stopped):
+        # A backwards seek into a long GOP can otherwise decode the same
+        # compressed frames once per step. Only read inside this exact walk.
+        if not (self.fast and isinstance(indices, range) and indices.step == -1):
+            for index in indices:
+                if stopped.is_set():
+                    return
+                yield index, self.read(index)
+            return
+        offset = 0
+        while offset < len(indices) and not stopped.is_set():
+            frame_bytes = self.frame_bytes or 1
+            budget = min(self.capacity // 2, 128 * 1024**2)
+            count = min(32, self.max_frames or 32, budget // frame_bytes) if self.frame_bytes else 1
+            block = indices[offset:offset + max(1, count)]
+            if len(block) == 1:
+                yield block[0], self.read(block[0])
+            else:
+                self.reverse_blocks += 1
+                decoded = []
+                for index in reversed(block):
+                    if stopped.is_set():
+                        return
+                    decoded.append((index, self.read(index)))
+                while decoded and not stopped.is_set():
+                    yield decoded.pop()
+            offset += len(block)
+
     def iter_frames(self, indices):
         """Overlap sequential decode with tracking, with a bounded lookahead."""
         pending = queue.Queue(maxsize=4 if self.capacity else 1)
@@ -140,10 +172,10 @@ class GrayFrameCache:
 
         def decode():
             try:
-                for index in indices:
+                for index, frame in self._ordered_frames(indices, stopped):
                     if stopped.is_set():
                         return
-                    publish((index, self.read(index), None))
+                    publish((index, frame, None))
                 publish((None, None, None))
             except Exception as error:
                 while not stopped.is_set():

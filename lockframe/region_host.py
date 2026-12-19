@@ -1,7 +1,7 @@
 """One authoritative clip footprint, integrated with the existing edit history."""
 from dataclasses import replace
 
-from .regions import BOX_CORNERS, TrackingRegion, shape_data, shape_matches, anchors_match
+from .regions import BOX_CORNERS, TrackingRegion, shape_data, shape_matches, anchors_match, guard_matches
 
 
 class RegionMixin:
@@ -11,6 +11,7 @@ class RegionMixin:
 
     def _region_stale(self):
         return bool(self.track is not None and (
+            not guard_matches(self.track, self.settings()) or
             not shape_matches(self.track, self.settings()) or
             not anchors_match(self.track, self.anchors, self.start_spin.value()-1, self.end_spin.value()-1)))
 

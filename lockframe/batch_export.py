@@ -90,7 +90,7 @@ def validate_clip(clip):
     if clip.track.tracking_mode != clip.settings.tracking_mode:
         raise ValueError("跟踪算法与结果不匹配")
     for name, default in (("perspective", False), ("smoothness", 3),
-                          ("adaptive_reference", False), ("planar_region", False)):
+                          ("adaptive_reference", False), ("planar_region", False), ("tracking_guard", False)):
         if clip.track.performance.get(name, default) != getattr(clip.settings, name):
             raise ValueError("跟踪参数与结果不匹配，请重新跟踪")
     if clip.track.lost_frames:

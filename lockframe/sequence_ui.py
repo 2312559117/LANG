@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QListWidget, QListWidgetItem, 
                                QHBoxLayout, QComboBox, QLabel, QFileDialog, QMessageBox, QApplication, QMenu)
 from PySide6.QtGui import QAction, QPixmap, QActionGroup
 
+from . import resource_policy as policy
 from .sequence import Clip, import_many, save_sequence, read_sequence, restore_sequence
 from .media import cache_root
 from .workers import QueueJob
@@ -107,6 +108,11 @@ class SequenceMixin:
         self.queue_mode = QComboBox()
         self.queue_mode.addItem("按序列顺序 · 逐条跟踪", 1)
         self.queue_mode.addItem("同时跟踪 · 两条并行", 2)
+        self.queue_mode.addItem(f"智能并行 · 本机最多 {policy.local_slots()} 条", policy.MAX_WORKERS)
+        self.queue_mode.setToolTip("智能并行按可用内存、分辨率、CPU 和就绪素材数分配任务。逐条和两条保持固定。")
+        self._refresh_queue_mode()
+        self.queue_mode.activated.connect(
+            lambda _: self.preferences.setValue("tracking_parallelism", self.queue_mode.currentData()))
         layout.addWidget(self.queue_mode)
         self.queue_button = QPushButton("一键跟踪选中素材")
         self.queue_button.setObjectName("trackAction")
@@ -360,6 +366,13 @@ class SequenceMixin:
                     thumbnail_error=error)
         item.setData(Qt.ItemDataRole.UserRole + 1, data)
         item.setToolTip(clip.info.path+"\n"+clip.summary+("\n预览图："+error if error else ""))
+
+    def _refresh_queue_mode(self):
+        automatic = self.queue_mode.findData(policy.MAX_WORKERS)
+        self.queue_mode.model().item(automatic).setEnabled(policy.unlocked())
+        selected = str(self.preferences.value("tracking_parallelism", "auto"))
+        mode = int(selected) if selected in ("1", "2") else policy.MAX_WORKERS if policy.unlocked() else 1
+        self.queue_mode.setCurrentIndex(self.queue_mode.findData(mode))
 
     def _sync_sequence_ui(self):
         idle = not self.busy

@@ -15,7 +15,7 @@ def crop_measured_result(result, start, end, settings, anchors):
     if not shape_matches(result, settings) or not anchors_match(result, anchors, result.start, result.end):
         return None
     if result.tracking_mode!=settings.tracking_mode:return None
-    for name,default in (('perspective',False),('smoothness',3),('adaptive_reference',False),('planar_region',False)):
+    for name,default in (('perspective',False),('smoothness',3),('adaptive_reference',False),('planar_region',False),('tracking_guard',False)):
         if result.performance.get(name,default)!=getattr(settings,name):return None
     part = slice(start-result.start, end-result.start+1)
     if (start,end)==(result.start,result.end) and result.performance.get('complete',True):
