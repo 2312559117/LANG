@@ -4,17 +4,19 @@
 
 拍摄绕车镜头时，车标、车灯或者车身细节常常会随着镜头移动，在画面里跑来跑去。用番茄跟踪，你可以在原视频里框住想跟随的区域，让软件分析它在每一帧的位置，再调整画面的裁切和位置，尽量让这个目标保持在你想要的构图里。
 
-除了汽车，你也可以尝试用它处理人物、产品或者其他有明显纹理的目标。它适合用来制作主体保持在画面某个位置、节奏跟随镜头变化的短视频效果。跟踪目标需要自己选择，遇到遮挡、反光或模糊时也可能需要手动修正。
-
-Tomato Tracker is an experimental, locally operated video tracking and subject-locking tool for Windows. It supports manual correction, synchronized previews, batch processing and optional time remapping.
-
 **[下载 Windows 版（含 EXE）](https://github.com/2312559117/LANG/releases/download/v0.7.44/TomatoTracker-0.7.44-Windows-x64.zip)**　·　[本次更新](docs/releases/v0.7.44.md)　·　[所有版本](https://github.com/2312559117/LANG/releases)
 
 当前版本 **v0.7.44**，适用于 64 位 Windows。视频在本地处理，无需上传素材。
 
-![番茄跟踪工作区示例](docs/images/workspace-demo.png)
+## 绕车实拍对比
 
-截图使用合成视频和演示进度，部分按钮位置可能与新版不同。
+**左侧白框是 v0.7.43，右侧橙框是 v0.7.44 的「增强防漂移」。** 看后半段镜头推近时，右侧的框会跟着车灯和车标变大。对照框中心的十字，看看它有没有偏离最初选中的位置。
+
+[![同一段绕车实拍，两版算法同步跟踪车灯和车标，右侧橙框随镜头推近而放大](media/tracking-v0.7.43-v0.7.44.webp)](https://github.com/2312559117/LANG/raw/refs/heads/main/media/tracking-v0.7.43-v0.7.44.mp4)
+
+**[下载完整对比视频 · MP4 · 60 fps · 9.13 秒 · 16 MB](https://github.com/2312559117/LANG/raw/refs/heads/main/media/tracking-v0.7.43-v0.7.44.mp4)**
+
+两版使用同一段原片和相同的首帧选区。车灯和车标分别跟踪，再把结果叠到画面上，方便对照。这里展示的是跟踪框的变化，还没有应用构图锁定。
 
 ## 下载 Windows 便携版
 
@@ -47,6 +49,14 @@ Tomato Tracker is an experimental, locally operated video tracking and subject-l
 - **导出视频**时，减少了 Windows 上解码、处理和编码之间的等待，仍从原片读取。具体耗时随视频编码和电脑配置变化，见[本机对照测试](VALIDATION.md)。
 
 ## 它能做什么？
+
+除了汽车，你也可以尝试用它处理人物、产品或者其他有明显纹理的目标。它适合用来制作主体保持在画面某个位置、节奏跟随镜头变化的短视频效果。跟踪目标需要自己选择，遇到遮挡、反光或模糊时也可能需要手动修正。
+
+Tomato Tracker is an experimental, locally operated video tracking and subject-locking tool for Windows. It supports manual correction, synchronized previews, batch processing and optional time remapping.
+
+![番茄跟踪工作区示例](docs/images/workspace-demo.png)
+
+截图使用合成视频和演示进度，部分按钮位置可能与新版不同。
 
 ### 框选目标，让画面跟着它走
 
