@@ -122,6 +122,7 @@ def load_checkpoint(path, key, count):
             if "guard_schema" in tracker:
                 history = arrays.get("guard_history")
                 if (tracker["guard_schema"] != GUARD_SCHEMA or not tracker.get("mstrack_v2")
+                        or type(tracker.get("guard_detail")) is not bool
                         or type(tracker.get("guard_stable")) is not int
                         or not 0 <= tracker["guard_stable"] <= tracker["age"]
                         or type(tracker.get("guard_cooldown")) is not int
@@ -171,7 +172,8 @@ def tracker_snapshot(tracker):
         metadata["motion_points_none"] = tracker._motion_points is None
         if getattr(tracker, "guard", None) is not None:
             values["guard_history"] = tracker.guard.history.copy()
-            metadata.update(guard_schema=GUARD_SCHEMA, guard_stable=tracker.guard.stable,
+            metadata.update(guard_detail=bool(getattr(tracker, "_detail_motion", False)),
+                            guard_schema=GUARD_SCHEMA, guard_stable=tracker.guard.stable,
                             guard_cooldown=tracker.guard.cooldown)
     return values, metadata
 

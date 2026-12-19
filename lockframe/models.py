@@ -68,6 +68,8 @@ class Settings:
         values = dict(values)
         values.pop("time_remap", None)
         values.pop("frame_interpolation", None)
+        if values.get("tracking_mode") == "detail":
+            values["tracking_mode"] = "normal"
         if values.get("retime"):
             from .time_remap_model import normalize_config
             values["retime"] = normalize_config(values["retime"])
@@ -284,6 +286,22 @@ def save_project(path: str, info: VideoInfo, settings: Settings,
     temporary.replace(destination)
 
 
+def migrate_detail_result(payload):
+    """Map v0.7.45 persisted mode names together, without blessing stale pairs.
+
+    Preserve measurements and the original revision. A subsequent tracking job
+    therefore cannot splice an old solver snapshot into a new automatic walk.
+    """
+    track = payload.get("track")
+    if not isinstance(track, dict):
+        return
+    was_detail = payload["settings"].get("tracking_mode") == "detail"
+    if was_detail != (track.get("tracking_mode") == "detail"):
+        payload["track"] = None
+    elif was_detail:
+        track["tracking_mode"] = "normal"
+
+
 def read_project(path: str) -> dict:
     if Path(path).stat().st_size > 100_000_000:
         raise ValueError("工程文件过大")
@@ -295,6 +313,7 @@ def read_project(path: str) -> dict:
     from .section_workflow import section_configuration
     payload["section_tracking"], payload["tracking_sections"] = section_configuration(
         payload.get("section_tracking", False), payload.get("tracking_sections", []), 2**31)
+    migrate_detail_result(payload)
     settings = Settings.from_dict(payload["settings"])
     settings.validate()
     payload["settings"] = asdict(settings)

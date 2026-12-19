@@ -552,6 +552,9 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.tracking_combo = QComboBox()
         self.tracking_combo.addItem("普通跟踪", "normal")
         self.tracking_combo.addItem("精准跟踪 · 加强", "precision")
+        self.tracking_combo.setItemData(self.tracking_combo.findData("normal"),
+            "开启增强防漂移时，自动匹配细边交点。拍立标时将三叉交点放在框心。",
+            Qt.ItemDataRole.ToolTipRole)
         self.tracking_combo.currentIndexChanged.connect(self._tracking_mode_changed)
         layout.addWidget(self.tracking_combo)
         self.tracking_hint = label("快速分析清晰目标，适合日常镜头。", "muted", True)
@@ -596,7 +599,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.tracking_guard_check = QCheckBox("增强防漂移")
         self.tracking_guard_check.setChecked(True)
         self.tracking_guard_check.setToolTip(
-            "普通跟踪的矩形和椭圆选区优先核对中心目标，支持缩放和遮挡后重捕获。"
+            "普通跟踪会在每个关键帧自动选择细边交点匹配或带缩放的光流跟踪。"
             "精准、透视、平面、自适应参考和多边形模式仅调整预警时长。"
             "切换将保留选区，需要重新跟踪。")
         self.tracking_guard_check.toggled.connect(self._guard_changed)
@@ -1405,6 +1408,11 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
     def _tracking_mode_changed(self, *args):
         if not self._ready or self.busy:
             return
+        changed_solver = self.sender() is self.tracking_combo and self.info is not None
+        if changed_solver:
+            # A paused solver cannot continue with another solver's observations.
+            self._abandon_paused_tracking(sync=False)
+            self._retrack_previous = None
         self._stop_play()
         self._tb_clear_history()
         self.track = self.plan = None
@@ -1416,6 +1424,9 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self._sync_ui()
         if not self.info:
             return
+        if changed_solver:
+            self._stash_clip()
+            self._refresh_sequence()
         if self.tracking_combo.currentData() == "precision":
             self._prepare_precision_preview()
         else:
@@ -2590,7 +2601,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
     def _show_help(self):
         QMessageBox.information(self, "使用番茄跟踪", "1. 导入 SDR 视频，或打开合成演示。\n"
             "2. 点击「裁剪视频片段」，预览并选择需要保留的起止时间。\n"
-            "3. 选择普通 / 精准跟踪；精准模式耗时更长，适合较难镜头。\n"
+            "3. 普通跟踪开启增强防漂移后自动匹配立标细节。精准跟踪适合较难镜头。\n"
             "4. 原片滚轮缩放或使用缩放按钮，中键拖动；框选或点选细节后开始跟踪。\n"
             "5. 预览上方可切换矩形、椭圆、多边形；选择顶点后可加点、删点或重置。\n"
             "6. 跟偏时暂停修正，修改后主动继续；改区域会保留并标记旧结果过期，重新跟踪后才能导出。\n"

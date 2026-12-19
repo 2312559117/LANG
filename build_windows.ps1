@@ -1,4 +1,4 @@
-﻿param([string]$FfmpegDirectory = "", [string]$FfmpegLicenseFile = "", [string]$FfmpegReadmeFile = "", [string]$ReleaseName = "TomatoTracker-0.7.44",
+﻿param([string]$FfmpegDirectory = "", [string]$FfmpegLicenseFile = "", [string]$FfmpegReadmeFile = "", [string]$ReleaseName = "TomatoTracker-0.7.46",
       [string]$DistPath = "", [string]$WorkPath = "", [string]$PythonExecutable = "")
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot

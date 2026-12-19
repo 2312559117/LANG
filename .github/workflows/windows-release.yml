@@ -41,16 +41,16 @@ jobs:
           LOCKFRAME_DATA_DIR: ${{ runner.temp }}/tomato-data
         run: |
           $version = & .\.venv\Scripts\python.exe -c "from lockframe import __version__; print(__version__)"
-          if ($version -ne '0.7.44') { throw 'Source version does not match the release.' }
+          if ($version -ne '0.7.46') { throw 'Source version does not match the release.' }
           & .\.venv\Scripts\python.exe main.py --diagnostics-check (Join-Path $env:RUNNER_TEMP 'tomato-source-diagnostics')
           if ($LASTEXITCODE -ne 0) { throw 'Source diagnostics check failed.' }
           $root = Split-Path -Parent $env:LOCKFRAME_FFMPEG_DIR
           $license = Join-Path $root 'LICENSE'
           $readme = Join-Path $root 'README.txt'
           $dist = Join-Path $env:RUNNER_TEMP 'tomato-release'
-          & .\build_windows.ps1 -FfmpegDirectory $env:LOCKFRAME_FFMPEG_DIR -FfmpegLicenseFile $license -FfmpegReadmeFile $readme -ReleaseName 'TomatoTracker-0.7.44' -DistPath $dist -WorkPath (Join-Path $env:RUNNER_TEMP 'tomato-build')
+          & .\build_windows.ps1 -FfmpegDirectory $env:LOCKFRAME_FFMPEG_DIR -FfmpegLicenseFile $license -FfmpegReadmeFile $readme -ReleaseName 'TomatoTracker-0.7.46' -DistPath $dist -WorkPath (Join-Path $env:RUNNER_TEMP 'tomato-build')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = Join-Path $dist 'TomatoTracker-0.7.44\TomatoTracker-0.7.44.exe'
+          $exe = Join-Path $dist 'TomatoTracker-0.7.46\TomatoTracker-0.7.46.exe'
           Remove-Item Env:LOCKFRAME_FFMPEG_DIR
           foreach ($check in @('self','import','sections','performance','drift-warning','diagnostics')) {
             $output = Join-Path $env:RUNNER_TEMP "tomato-check-$check"
@@ -58,14 +58,15 @@ jobs:
             if ($process.ExitCode -ne 0) { throw "$check self-check failed ($($process.ExitCode))" }
           }
           $usage = @'
-          番茄跟踪 v0.7.44 Windows 便携版
-          请完整解压文件夹，双击 TomatoTracker-0.7.44.exe 启动。
+          番茄跟踪 v0.7.46 Windows 便携版
+          请完整解压文件夹，双击 TomatoTracker-0.7.46.exe 启动。
           请保留 _internal 等全部文件。升级前请先备份素材序列和原工程。
-          右侧「跟踪」标题旁的菜单可开启「增强防漂移」。旧工程默认保留原算法。
-          「窗口 → 跟踪设置」可选择智能并行。详细变化见 docs/releases/v0.7.44.md。
+          拍镂空立标时，在普通跟踪里把金属交点放在框心，点击「开始跟踪」。
+          新工作区默认开启「增强防漂移」。旧工程可在右侧「跟踪」菜单里检查此项。
+          使用技巧和兼容说明见 source/docs/releases/v0.7.46.md。
           项目与问题反馈：https://github.com/2312559117/LANG
           '@
-          [IO.File]::WriteAllText((Join-Path $dist 'TomatoTracker-0.7.44\使用说明.txt'), $usage, [Text.Encoding]::UTF8)
+          [IO.File]::WriteAllText((Join-Path $dist 'TomatoTracker-0.7.46\使用说明.txt'), $usage, [Text.Encoding]::UTF8)
           .\.venv\Scripts\python.exe packaging\create_windows_release.py $dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish release
@@ -74,10 +75,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release view v0.7.44 *> $null
-          if ($LASTEXITCODE -eq 0) { throw 'Release v0.7.44 already exists; refusing to replace its assets.' }
+          gh release view v0.7.46 *> $null
+          if ($LASTEXITCODE -eq 0) { throw 'Release v0.7.46 already exists; refusing to replace its assets.' }
           $dist = Join-Path $env:RUNNER_TEMP 'tomato-release'
-          $notes = Join-Path $env:GITHUB_WORKSPACE 'docs/releases/v0.7.44.md'
+          $notes = Join-Path $env:GITHUB_WORKSPACE 'docs/releases/v0.7.46.md'
           if (-not (Test-Path -LiteralPath $notes -PathType Leaf)) { throw 'Missing release notes' }
-          gh release create v0.7.44 (Join-Path $dist 'TomatoTracker-0.7.44-Windows-x64.zip') (Join-Path $dist 'SHA256SUMS.txt') --target $env:GITHUB_SHA --title '番茄跟踪 v0.7.44 · 增强防漂移与智能并行（Windows x64）' --notes-file $notes --latest
+          gh release create v0.7.46 (Join-Path $dist 'TomatoTracker-0.7.46-Windows-x64.zip') (Join-Path $dist 'SHA256SUMS.txt') --target $env:GITHUB_SHA --title '番茄跟踪 v0.7.46 · 普通跟踪自动匹配车标细节（Windows x64）' --notes-file $notes --latest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

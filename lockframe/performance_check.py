@@ -28,8 +28,26 @@ def check_performance(folder):
     create_demo(str(source),frames=24,width=320,height=180)
     info=import_video(str(source),cancel);anchor=demo_frame(0,320,180)[1]
     guarded=track_video(info,{0:anchor},0,23,cancel,tracking_guard=True,drift_review='standard')
-    assert guarded.performance['tracking_guard'] and guarded.performance['tracking_revision']=='guard-v1'
+    assert guarded.performance['tracking_guard'] and guarded.performance['tracking_revision']=='guard-auto-v2'
     assert is_complete(guarded) and not guarded.lost_frames
+    import cv2
+    def junction(x):
+        image = np.full((128,180),112,np.uint8)
+        for thickness,tone in ((5,40),(2,232)):
+            for dx,dy in ((6,-29),(-28,13),(24,18)):
+                cv2.line(image,(x,64),(x+dx,64+dy),tone,thickness,cv2.LINE_AA)
+        return image
+    solver = FeatureTracker(junction(72), [48,40,48,48], tracking_guard=True)
+    assert solver._detail_motion
+    errors = []
+    for x in range(73,97):
+        obs = solver.step(junction(x))
+        assert obs.state == "tracked"
+        errors.append(np.linalg.norm(obs.box[:2]+obs.box[2:]/2-[x,64]))
+    assert max(errors) < 2.
+    dense = np.random.default_rng(212).integers(0,256,(128,180),dtype=np.uint8)
+    assert not FeatureTracker(dense,[48,40,48,48],tracking_guard=True)._detail_motion
+    assert guarded.tracking_mode == "normal"
     original=FeatureTracker.step;calls=[]
     def weak(self,gray):
         value=original(self,gray);calls.append(1)
@@ -61,6 +79,13 @@ def check_performance(folder):
         with patch.object(app,'QSettings',lambda *args:QSettings(str(directory/'prefs.ini'),QSettings.Format.IniFormat)):
             window=app.MainWindow()
         assert window.settings().tracking_guard and window.tracking_guard_action.isChecked()
+        assert [window.tracking_combo.itemData(i) for i in range(window.tracking_combo.count())] == [
+            "normal", "precision"]
+        window.tracking_combo.setCurrentIndex(window.tracking_combo.findData("precision"))
+        assert window.settings().tracking_mode=="precision"
+        window.settings().validate()
+        window.tracking_combo.setCurrentIndex(window.tracking_combo.findData("normal"))
+        assert window.settings().tracking_mode=="normal" and window.perspective_check.isEnabled()
         window.tracking_guard_action.trigger()
         assert not window.settings().tracking_guard
         window.tracking_guard_check.click()
@@ -145,7 +170,16 @@ def check_performance(folder):
         assert window.settings().tracking_guard and window.track is None and window.plan is None
         assert window.anchors == anchors and window.reader is reader and not window.export_button.isEnabled()
         assert window._clip().settings.tracking_guard and window._clip().track is None
-        return dict(tracking_guard=True,performance_toggle=True, logical_cpus=policy.cpu_count(), stored_budgets_preserved=True,
+        window._tracking_paused(paused)
+        anchors = dict(window.anchors)
+        with patch.object(window, "_prepare_precision_preview"):
+            window.tracking_combo.setCurrentIndex(window.tracking_combo.findData("precision"))
+        assert window._paused_tracking is None and window.track is None and window._retrack_previous is None
+        assert window._clip().tracking_resume is None and window._clip().settings.tracking_mode=="precision"
+        assert window.anchors==anchors and window.track_button.isEnabled()
+        assert not window.continue_button.isEnabled() and window.active_clip_id not in window._paused_by_clip
+        return dict(auto_detail=True,two_modes=True,detail_max_error_px=float(max(errors)),switch_after_pause=True,
+            tracking_guard=True,performance_toggle=True, logical_cpus=policy.cpu_count(), stored_budgets_preserved=True,
             review_pauses_without_lost=True,unconfirmed_review_blocked=True,
             explicit_confirmation_seed=True,confirmed_continue_complete=True,
             prerender_frames=payload['frames'],cached_playback=True,parameter_invalidation=True,

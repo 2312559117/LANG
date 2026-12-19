@@ -158,7 +158,23 @@ class FeatureTracker:
                             and not self.planar_region and not self.adaptive_reference
                             and shape in {"rectangle", "circle", "ellipse"})
         self.guard = None
-        if self._mstrack_v2:
+        self._detail_motion = False
+        if self._mstrack_v2 and tracking_guard:
+            from .detail_motion import DetailMotion, detail_scale, prefer_detail
+            if prefer_detail(gray, self.box, shape):
+                self._motion_scale = detail_scale(gray, self.box)
+                self._motion_previous = self._motion_gray(gray)
+                self._motion_box = self.box * self._motion_scale
+                self._motion_base_size = self._motion_box[2:].copy()
+                try:
+                    self.guard = DetailMotion(self)
+                except (ValueError, cv2.error):
+                    # A weak initial patch may still work with scale-aware LK.
+                    # Never change solvers after a real loss during the walk.
+                    log.info("关键帧细节参考不足，使用普通光流")
+                else:
+                    self._detail_motion = True
+        if self._mstrack_v2 and self.guard is None:
             self._motion_scale = min(1., 960. / max(self.height, self.width))
             if tracking_guard and min(self.box[2:]) * self._motion_scale < 12:
                 # Keep at least a small textured patch when possible on 4K sources.
@@ -709,8 +725,8 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
     # The recovered engine samples the source frames directly, then performs
     # one INTER_AREA reduction to a 960-pixel long edge.  Re-resampling the
     # existing 1280-pixel H.264 proxy shifted the reference trajectory by
-    # several pixels, so ordinary v2 uses the source while all other modes keep
-    # their established proxy/precision inputs.
+    # several pixels. Ordinary v2 and the detail solver can use source frames
+    # when indexing matches. Other modes keep their established inputs.
     source_frames = mstrack_v2 and not info.hdr
     try:
         reader = GrayFrameCache(info.path if source_frames else info.proxy, options, cancel)
@@ -743,7 +759,14 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
     # Keep the existing revisions for the other tracking paths.
     from .motion_guard import REVISION as GUARD_REVISION
     revision = GUARD_REVISION if tracking_guard else TRACKING_REVISION
-    reference_revision = (7 if tracking_guard else 6) if mstrack_v2 else (4 if shape != "rectangle" else 3)
+    reference_revision = 6 if mstrack_v2 else (4 if shape != "rectangle" else 3)
+    auto_guard = tracking_guard and mstrack_v2
+    detail_walks = 0
+    motion_input = "source" if source_frames else "proxy"
+    if auto_guard:
+        from .detail_motion import AUTO_REVISION
+        revision = AUTO_REVISION
+        reference_revision = 9
     continuation_signature = {
         "source_identity": source_identity(info), "range": (start, end), "mode": mode,
         "anchors": {frame: tuple(anchors[frame]) for frame in active},
@@ -756,6 +779,8 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
     if tracking_sections:
         continuation_signature["tracking_sections"] = tracking_sections
     from .drift_review import REVIEW_REVISION, TIMED_REVIEW_REVISION
+    if auto_guard:
+        continuation_signature["motion_input"] = motion_input
     review_revision = TIMED_REVIEW_REVISION if tracking_guard else REVIEW_REVISION
     if drift_review!='off':
         continuation_signature.update(drift_review=drift_review,drift_review_revision=review_revision)
@@ -789,6 +814,7 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
                 and (grids is None or previous.confidence_grids is not None)
                 and previous.performance.get("reference_revision") == reference_revision
                 and previous.performance.get("tracking_guard", False) is tracking_guard
+                and (not auto_guard or previous.performance.get("motion_input") == motion_input)
                 and previous.performance.get("tracking_revision") == revision)
     reusable = reusable and previous.performance.get("tracking_sections", []) == tracking_sections
     reusable = reusable and previous.performance.get('drift_review','off')==drift_review
@@ -872,6 +898,7 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
             "adaptive_reference": adaptive_reference, "planar_region": planar_region,
             "confidence_mesh": confidence_mesh, "reference_revision": reference_revision,
             "tracking_revision": revision,
+            **({"motion_input": motion_input} if auto_guard else {}),
             "opencv": cv2.__version__, "acceleration": options.acceleration,
             **({"tracking_sections": tracking_sections} if tracking_sections else {}),
             **({'drift_review':drift_review,'drift_review_revision':review_revision} if drift_review!='off' else {})})
@@ -961,7 +988,8 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
                               "segmented_tracking": segmented_tracking, "segment_frames": segment_frames,
                               "confidence_mesh": confidence_mesh, "complete": bool(complete)}
         result.performance["tracking_guard"] = tracking_guard
-        if tracking_guard and mstrack_v2:
+        if auto_guard:
+            result.performance.update(motion_input=motion_input, detail_walks=detail_walks)
             result.performance["backend"] += " · 增强防漂移"
         if tracking_sections:
             result.performance["tracking_sections"] = [dict(section) for section in tracking_sections]
@@ -1072,6 +1100,10 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
                                      smoothness=smoothness, adaptive_reference=adaptive_reference,
                                      planar_region=planar_region, polygon_points=polygon_points,
                                      **({"tracking_guard": True} if tracking_guard and mstrack_v2 else {}))
+        nonlocal detail_walks
+        if getattr(tracker, "_detail_motion", False):
+            detail_walks += 1
+            log.info("普通跟踪自动采用细节匹配 关键帧=%d 方向=%d", seed, direction)
         tracker.confidence_mesh_enabled = confidence_mesh
         first_frame = seed + direction
         last_frame = seed
@@ -1084,7 +1116,12 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
             continuation=(resume_data[0],resume_data[1]['tracker'],resume_data[1]['last_frame'],resume_data[1].get('review_monitor'))
         if continuation is not None:
             values,tracker_meta,candidate,diagnostic=continuation
-            if drift_review=='off' or monitor.restore(diagnostic,start=min(seed,destination),end=max(seed,destination),frame=candidate,direction=direction):
+            compatible = not auto_guard or (
+                tracker_meta.get("guard_detail") is getattr(tracker, "_detail_motion", False)
+                and values.get("motion_reference", np.empty(0)).shape == tracker._motion_reference.shape)
+            if compatible and (drift_review=='off' or monitor.restore(
+                    diagnostic, start=min(seed,destination), end=max(seed,destination),
+                    frame=candidate, direction=direction)):
                 last_frame=int(candidate)
                 restore_tracker(tracker,values,tracker_meta,reader.read(last_frame))
                 first_frame=last_frame+direction
@@ -1166,7 +1203,7 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
                 valid &= not np.any(values["computed"] & ~requested)
                 valid &= meta.get("walk") != len(walk_list) or bool(values["computed"][requested].all())
                 if meta.get("tracker") and valid:
-                    valid &= ("guard_schema" in meta["tracker"]) == (tracking_guard and mstrack_v2)
+                    valid &= ("guard_schema" in meta["tracker"]) == auto_guard
                     seed, destination, direction = walk_list[meta["walk"]] if meta["walk"] < len(walk_list) else (0, 0, 0)
                     last_frame = meta.get("last_frame", -1)
                     valid &= direction != 0 and min(seed, destination) <= last_frame <= max(seed, destination)

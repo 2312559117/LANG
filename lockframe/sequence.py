@@ -13,7 +13,7 @@ import threading
 
 import numpy as np
 
-from .models import VideoInfo, Settings, TrackResult, file_fingerprint
+from .models import VideoInfo, Settings, TrackResult, file_fingerprint, migrate_detail_result
 from .media import import_video, inspect_video, check_cancel, Cancelled
 from .performance import ComputeOptions, memory_status
 from . import resource_policy as policy
@@ -246,6 +246,7 @@ def read_sequence(path):
     clips = []
     for raw in data["clips"]:
         info = VideoInfo(**raw["info"])
+        migrate_detail_result(raw)
         settings = Settings.from_dict(raw["settings"])
         settings.validate()
         anchors = {int(k): tuple(v) for k, v in raw["anchors"].items()}
