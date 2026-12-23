@@ -128,6 +128,12 @@ def open_export_queue(window, selected=True):
     except Exception as error:
         QMessageBox.warning(window, "无法建立导出队列", str(error))
         return
+    from .hdr_color import compatibility_note
+    notes = sorted({compatibility_note(clip.info, clip.settings.output_color)
+                    for clip, task in zip(clips, tasks) if clip.info.dynamic_hdr and not task.reason})
+    if notes and QMessageBox.question(window, '确认批量兼容导出', '\n'.join(notes) + '\n继续导出？',
+                                       QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        return
     window.preferences.setValue("export_folder", directory)
     window.export_queue = ExportQueueDialog(tasks, directory, window)
     window._proxy_warmup.interrupt()

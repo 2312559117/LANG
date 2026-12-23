@@ -126,7 +126,7 @@ def install_ad_workspace(w):
     file_menu=menu.addMenu('文件');file_menu.addActions(file_actions)
     for title,items in (
         ('编辑',(('撤销',lambda:w._tb_operation('undo')),('重做',lambda:w._tb_operation('redo')))),
-        ('视图',(('适配原片',w.canvas.reset_view),('区域与数值微调',lambda:w._open_settings(2)),
+        ('视图',(('HDR 双预览…',w._open_hdr_view),('适配原片',w.canvas.reset_view),('区域与数值微调',lambda:w._open_settings(2)),
                  ('时间轴显示帧号',lambda:w._tb_units(0)),('时间轴显示时间码',lambda:w._tb_units(1)))),
         ('播放',(('播放 / 暂停',w._toggle_play),('播放范围 / 关键帧',w._tb_menu))),
         ('跟踪',(('开始跟踪',w._start_tracking),('暂停修正',w._pause_tracking),('继续跟踪',w._continue_tracking))),
@@ -155,6 +155,11 @@ def install_ad_workspace(w):
     w.asset_status_bar.progress_label.hide()
     w.asset_status_bar.show();head.addWidget(w.asset_status_bar,1)
     head.addWidget(w.region_toolbar);w.region_toolbar.show()
+    w.hdr_view_button = QPushButton('HDR 双预览')
+    w.hdr_view_button.setToolTip('按源时间对照原片与构图。Windows HDR 未开启时自动映射到 SDR。')
+    w.hdr_view_button.clicked.connect(w._open_hdr_view)
+    head.addWidget(w.hdr_view_button)
+    w.hdr_view_button.hide()
     head.addStretch()
     link=QLabel();link.setPixmap(icon('link',colour='#e88c51').pixmap(22,22));head.addWidget(link)
     w.sync_label.setText('原片 / 效果预览  |  同步播放');w.sync_label.show();head.addWidget(w.sync_label)
@@ -213,6 +218,7 @@ def install_ad_workspace(w):
     w.asset_select_visible.setToolTip('只选择当前筛选后可见的素材')
     w.asset_select_visible.clicked.connect(w._select_visible_clips);selection_row.addWidget(w.asset_select_visible)
     materials.content.layout().insertWidget(2,selection_bar)
+    w._ad_filter_mode = "all"
     w.clip_list.itemSelectionChanged.connect(w._update_asset_count)
     w._update_asset_count()
     w.clip_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -350,7 +356,7 @@ def ad_resize(w):
     w.sidebar_sections['tracking'].content.layout().setSpacing(4 if compact else 8)
     w.sidebar_sections['lock'].layout().setSpacing(6 if compact else 14)
     w.sidebar_sections['lock'].content.layout().setSpacing(4 if compact else 10)
-    w.sync_label.setVisible(w.central_preview.width()>=720)
+    w.sync_label.setVisible(w.central_preview.width() >= (850 if w.info and w.info.hdr else 720))
 
 
 def ad_sync(w, *, playback=False):
@@ -375,6 +381,8 @@ def ad_sync(w, *, playback=False):
         progress.set_expanded(False)
     progress.show()
     if hasattr(w.strip,'set_media'):w.strip.set_media(w.info)
+    w.hdr_view_button.setVisible(bool(w.info and w.info.hdr))
+    w.hdr_view_button.setEnabled(not w.busy)
     w.status_label.setToolTip(w.status_label.text()+'\n'+w.preview_note.text())
     w.track_legend.hide()
     w.sync_label.setText('原片 / 效果预览  |  同步播放')

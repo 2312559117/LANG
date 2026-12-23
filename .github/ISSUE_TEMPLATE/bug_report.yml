@@ -20,7 +20,7 @@ body:
     id: environment
     attributes:
       label: 系统与软件版本
-      placeholder: 例如 Windows 11，番茄跟踪 v0.7.46
+      placeholder: 例如 Windows 11，番茄跟踪 v0.7.47
     validations:
       required: true
   - type: textarea

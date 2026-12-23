@@ -4,9 +4,9 @@
 
 拍摄绕车镜头时，车标、车灯或者车身细节常常会随着镜头移动，在画面里跑来跑去。用番茄跟踪，你可以在原视频里框住想跟随的区域，让软件分析它在每一帧的位置，再调整画面的裁切和位置，尽量让这个目标保持在你想要的构图里。
 
-**[下载 Windows 版（含 EXE）](https://github.com/2312559117/LANG/releases/download/v0.7.46/TomatoTracker-0.7.46-Windows-x64.zip)**　·　[本次更新](docs/releases/v0.7.46.md)　·　[所有版本](https://github.com/2312559117/LANG/releases)
+**[下载 Windows 版（含 EXE）](https://github.com/2312559117/LANG/releases/download/v0.7.47/TomatoTracker-0.7.47-Windows-x64.zip)**　·　[本次更新](docs/releases/v0.7.47.md)　·　[所有版本](https://github.com/2312559117/LANG/releases)
 
-当前版本 **v0.7.46**，适用于 64 位 Windows。视频在本地处理，无需上传素材。
+当前版本 **v0.7.47**，适用于 64 位 Windows。视频在本地处理，无需上传素材。
 
 ## 绕车实拍对比
 
@@ -20,25 +20,41 @@
 
 ## 下载 Windows 便携版
 
-**[番茄跟踪 v0.7.46 · Windows x64 ZIP（含 EXE）](https://github.com/2312559117/LANG/releases/download/v0.7.46/TomatoTracker-0.7.46-Windows-x64.zip)** · [GitHub 发行页](https://github.com/2312559117/LANG/releases/tag/v0.7.46) · [SHA-256 校验文件](https://github.com/2312559117/LANG/releases/download/v0.7.46/SHA256SUMS.txt)
+**[番茄跟踪 v0.7.47 · Windows x64 ZIP（含 EXE）](https://github.com/2312559117/LANG/releases/download/v0.7.47/TomatoTracker-0.7.47-Windows-x64.zip)** · [GitHub 发行页](https://github.com/2312559117/LANG/releases/tag/v0.7.47) · [SHA-256 校验文件](https://github.com/2312559117/LANG/releases/download/v0.7.47/SHA256SUMS.txt)
 
-把 ZIP **完整解压到一个新文件夹**，保留里面的 `_internal` 文件夹，双击 `TomatoTracker-0.7.46.exe` 即可使用，无需单独安装 Python。页面上的「Code → Download ZIP」只提供源代码。
+把 ZIP **完整解压到一个新文件夹**，保留里面的 `_internal` 文件夹，双击 `TomatoTracker-0.7.47.exe` 即可使用，无需单独安装 Python。页面上的「Code → Download ZIP」只提供源代码。
 
 从旧版升级时，建议先用「文件 → 保存素材序列…」备份工程，保留原视频和旧版副本。关闭旧版后，在新版用「文件 → 打开素材序列…」继续。
 
-## v0.7.46 更新了什么？
+### 用 PowerShell 下载
 
-拍镂空车标时，楼房的窗框会从金属环里滑过去。有时候车标还在画面中间，跟踪框已经跟着窗框走了。这次主要改的就是这个问题。
+在空文件夹中打开 PowerShell，粘贴下面的命令。下载中断时，在同一个文件夹重新执行即可续传。命令只下载文件，完成后按上面的步骤解压启动。
 
-**还是选「普通跟踪」。** 新工作区默认开启「增强防漂移」。用矩形或椭圆框选目标，软件会在每个手动关键帧检查画面里的边缘和纹理，自动选择匹配方法。
+```powershell
+curl.exe -fL --retry 3 -C - -O "https://github.com/2312559117/LANG/releases/download/v0.7.47/TomatoTracker-0.7.47-Windows-x64.zip"
+```
+
+## v0.7.47 更新了什么？
+
+用 iPhone 拍车时，想保留车灯和车漆里的高光，又要给普通屏幕交一份视频？现在可以**跟踪一次，分别导出 HDR 和 SDR 两份成片**。
+
+1. **先看素材角标。** 导入原始 MOV 后，素材库会标出 DV 8.4、HLG、HDR10 或 SDR 等类型。照常框选、跟踪和构图。
+2. **检查高光。** 打开「视图 → HDR 双预览」，同步查看原片和锁定画面。主编辑区沿用 SDR 代理。检查窗口在支持且已开启 Windows HDR 的屏幕上显示 HDR，否则两边都显示 SDR。
+3. **按用途导出。** 在「窗口 → 输出设置」选择「跟随原片」、HDR10、HLG 或 SDR。想保留 DV 8.4 的 HLG 兼容画面就用「跟随原片」，交给只支持普通视频的软件就选「SDR」。批量导出时每条素材可以各选一种。
+
+兼容导出不保留 Dolby Vision 或 HDR10+ 动态元数据，请留好原片。DV 8.4 已做模拟素材测试，真实 iPhone 直拍长镜头仍待验证。
+
+[完整更新说明](docs/releases/v0.7.47.md) · [HDR 使用指南](documentation/hdr-v0.7.47.md) · [测试记录](VALIDATION.md) · [上一版的车标跟踪改进](docs/releases/v0.7.46.md)
+
+### 如何跟住镂空车标
+
+拍镂空车标时，楼房的窗框会从金属环里滑过去。建议先选「普通跟踪」，确认「增强防漂移」已开启。软件会根据每个手动关键帧的边缘和纹理选择匹配方法。
 
 - **跟立标**时，先放大原片，框住三叉交点和伸出去的一小段金属边，把交点放在框心。细节匹配会用固定大小的框跟随交点。
 - **跟反光字牌**时，挑几个清晰的字母转角，尽量避开移动的亮斑。
 - **拍推近镜头**时，纹理丰富的目标仍用原来的光流跟踪。匹配点充足时，框会跟着目标变大。
 
-旧工程沿用之前的增强开关。想让旧素材用上新算法，在右侧「跟踪」菜单里勾选「增强防漂移」，确认框选后重新跟踪。目标被挡住或离开画面时，仍可能需要暂停修正或调整出点。
-
-[完整更新说明](docs/releases/v0.7.46.md) · [实拍与自动测试结果](VALIDATION.md) · [上个公开版本的更新](docs/releases/v0.7.44.md)
+旧工程沿用之前的增强开关。想让旧素材用上细节匹配，在右侧「跟踪」菜单里勾选「增强防漂移」，确认框选后重新跟踪。目标被挡住或离开画面时，仍可能需要暂停修正或调整出点。
 
 ### 看素材时就能先框选
 
@@ -120,7 +136,7 @@ Tomato Tracker is an experimental, locally operated video tracking and subject-l
 
 ## Windows 源码运行
 
-准备 64 位 Windows、Python 3.12，以及可以从命令行调用的 FFmpeg 和 FFprobe。FFmpeg 需要包含 H.264 编码器（例如 libx264）。GPU 编码功能还需要对应的编码器和驱动。
+准备 64 位 Windows、Python 3.12，以及可以从命令行调用的 FFmpeg 和 FFprobe。FFmpeg 需要包含 H.264 编码器（例如 libx264）。处理 HDR 还需要 10 位 HEVC 编码器（例如 libx265），以及 zscale 和 tonemap 滤镜。GPU 编码功能还需要对应的编码器和驱动。
 
 ```powershell
 git clone https://github.com/2312559117/LANG.git

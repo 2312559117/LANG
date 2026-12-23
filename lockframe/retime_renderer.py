@@ -20,7 +20,9 @@ import cv2
 import numpy as np
 
 from .encoding import HardwareEncodingError,encoder_options,select_encoder
-from .media import NO_WINDOW,check_cancel,find_tool
+from .media import NO_WINDOW,check_cancel,find_tool,native_metadata
+from .encoding import select_hevc, hevc_options
+from .hdr_color import color_plan, compatibility_note, output_label, PQ
 from .models import file_fingerprint
 from .stabilization import build_plan
 from .retime_frames import NativeFrameStore,cancel_guard,canonical_format,fps_text,probe_native,temp_root
@@ -107,8 +109,10 @@ def _x265_metadata(info,metadata):
         if not re.fullmatch(r'\d{1,7},\d{1,7}',light):
             raise ValueError('HDR content light 元数据格式无效')
         values.append('max-cll='+light)
-    if getattr(info,'hdr',False):
+    if info.color_transfer == PQ and (mastering or light):
         values.append('hdr10=1')
+    if not light:
+        values.append('cll=0')
     return ':'.join(values)
 
 
@@ -126,20 +130,31 @@ def _render_attempt(info,track,settings,frame_map,store,plan,silent,cancel,progr
     config=getattr(settings,'retime',{}) or {}
     flow_enabled=bool(config.get('enabled') and config.get('optical_flow'))
     allow_fallback=bool(config.get('allow_frame_fallback',False))
-    flow=create_interpolator(config.get('flow_backend','auto'),allow_fallback=allow_fallback,cancel=cancel) if flow_enabled else None
-    depth=store.format.depth
-    hdr=bool(getattr(info,'hdr',False))
-    if hdr and depth<10:
-        if flow:flow.close()
-        raise ValueError('HDR源片低于10位，当前不能保证HDR输出；未静默编码为8位HDR')
-    if depth not in (8,10,12):
-        if flow:flow.close()
+    pixel_format = store.format.canonical_name
+    color = color_plan(info, settings.output_color, pixel_format)
+    out = color.output
+    depth, hdr = out.bit_depth, out.hdr
+    if info.hdr and store.format.depth < 10:
+        raise ValueError('HDR源片低于10位，无法安全处理')
+    if depth not in (8, 10, 12):
         raise ValueError(f'当前MP4编码不能无损保留 {depth} 位采样，请使用8/10/12位源片；未自动降位')
-    pixel_format=store.format.canonical_name
-    if encoder=='libx265':
+    output_metadata = metadata if settings.output_color == 'source' else {}
+    fmt = color.pixel_format
+    sei = []
+    if encoder == 'libx265':
         options=['-c:v','libx265','-preset','fast','-crf',str(settings.crf),
-                 '-x265-params',_x265_metadata(info,metadata),'-tag:v','hvc1']
-    else:options=encoder_options(encoder,settings.crf)
+                 '-x265-params',_x265_metadata(out,output_metadata),'-tag:v','hvc1']
+    elif encoder.startswith('hevc_'):
+        options = hevc_options(encoder, settings.crf)
+        fmt = 'p010le'
+        if out.mastering_display:
+            sei.extend(['-mastering_display', out.mastering_display])
+        if out.content_light:
+            sei.extend(['-content_light', out.content_light])
+    else:
+        options = encoder_options(encoder,settings.crf)
+    filters = ['-vf',color.filters] if color.filters else []
+    flow=create_interpolator(config.get('flow_backend','auto'),allow_fallback=allow_fallback,cancel=cancel) if flow_enabled else None
     warped=OrderedDict();fallbacks=[]
     timing=dict(warp_seconds=0.,synthesis_seconds=0.,encode_write_seconds=0.)
     boundaries={int(s['start'])-track.start for s in track.performance.get('tracking_sections',[]) if int(s['start']) > track.start}
@@ -162,8 +177,9 @@ def _render_attempt(info,track,settings,frame_map,store,plan,silent,cancel,progr
         with encode_log.open('wb') as errors:
             process=open_raw_process([find_tool('ffmpeg'),'-hide_banner','-loglevel','error','-nostdin','-y',
                 '-f','rawvideo','-pix_fmt',pixel_format,'-s',f'{plan.width}x{plan.height}',
-                '-r',fps_text(info.fps),'-i','pipe:0','-an',*options,*_metadata_args(info,metadata),
-                '-pix_fmt',pixel_format,'-movflags','+faststart',str(silent)],
+                '-r',fps_text(info.fps),*_metadata_args(info,metadata),*sei,'-i','pipe:0','-an',
+                *filters,*options,*_metadata_args(out,output_metadata),
+                '-pix_fmt',fmt,'-movflags','+faststart',str(silent)],
                 stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=errors,creationflags=NO_WINDOW)
             with cancel_guard(process,cancel):
                 for output_index,position in enumerate(frame_map):
@@ -194,7 +210,11 @@ def _render_attempt(info,track,settings,frame_map,store,plan,silent,cancel,progr
                         backend=flow.backend_name if flow else 'nearest'
                         progress(.12+.73*(output_index+1)/len(frame_map),
                                  f'变速渲染 {output_index+1}/{len(frame_map)} · {backend} · {encoder}')
-                process.stdin.close()
+                try:
+                    process.stdin.close()
+                except (BrokenPipeError, OSError) as error:
+                    check_cancel(cancel)
+                    raise HardwareEncodingError('编码器已中断') from error
                 while process.poll() is None:
                     check_cancel(cancel);cancel.wait(.1)
                 check_cancel(cancel)
@@ -207,7 +227,9 @@ def _render_attempt(info,track,settings,frame_map,store,plan,silent,cancel,progr
             fallbacks.insert(0,status['fallback_reason'])
         return dict(actual_backend=flow.backend_name if flow else 'nearest',flow_pairs=stats.get('prepared_pairs',0),
                     flow_statistics=stats,flow_status=status,fallbacks=fallbacks,encoder=encoder,
-                    pixel_format=pixel_format,bit_depth=depth,hdr=hdr,stage_timing=timing)
+                    pixel_format=color.pixel_format,bit_depth=depth,hdr=hdr,stage_timing=timing,
+                    color_mode=settings.output_color, color_label=output_label(info, settings.output_color),
+                    color_note=compatibility_note(info, settings.output_color))
     finally:
         if process is not None:
             if process.poll() is None:process.kill()
@@ -249,7 +271,11 @@ def _validate_product(path,info,metadata,report,frame_count,cancel):
     actual_depth=parse_format(canonical_format(actual.get('pix_fmt',''))).depth
     if actual_depth!=report['bit_depth']:
         raise ValueError('编码器改变了原生采样位深，未提交成品')
-    if report['hdr']:
+    if report['hdr'] or report.get('color_mode', 'source') != 'source':
+        native = native_metadata(actual)
+        for key in ('mastering_display','content_light'):
+            if getattr(info,key,'') and native.get(key) != getattr(info,key):
+                raise ValueError('编码器未保留 HDR 静态元数据：'+key)
         for field in ('color_primaries','color_transfer','color_space'):
             expected=_color_value(info,metadata,field)
             if expected is not None and actual.get(field)!=expected:
@@ -272,10 +298,10 @@ def render_retimed_video(info,track,settings,frame_map,destination,cancel,progre
     if file_fingerprint(info.path)!=info.fingerprint:raise ValueError('原视频已变化，请重新导入和跟踪')
     values=validate_frame_map(frame_map,track.count)
     metadata=probe_native(info.path,cancel)
-    for side in metadata.get('side_data_list',[]):
-        kind=str(side.get('side_data_type','')).lower()
-        if any(term in kind for term in ('dovi','dolby vision','smpte2094','hdr10+')):
-            raise ValueError('当前原生变速尚不能保留动态HDR/Dolby Vision元数据，未静默降级')
+    if metadata.get('dynamic_hdr','') != info.dynamic_hdr:
+        raise ValueError('原片 HDR 兼容层信息有变化，请重新导入素材再导出。')
+    color = color_plan(info, settings.output_color, canonical_format(metadata.get('pix_fmt', info.pixel_format)))
+    out_metadata = metadata if settings.output_color == 'source' else {}
     plan=build_plan(info,track,settings)
     target.parent.mkdir(parents=True,exist_ok=True)
     config=getattr(settings,'retime',{}) or {}
@@ -285,16 +311,33 @@ def render_retimed_video(info,track,settings,frame_map,destination,cancel,progre
         silent,finished=folder/'video.mp4',folder/'finished.mp4'
         with open_frame_store(info,track,values,folder,cancel,
                 (lambda value,text:progress(.12*value,text)) if progress else None,metadata=metadata) as store:
-            native_high=store.format.depth>8 or bool(getattr(info,'hdr',False))
-            encoder='libx265' if native_high else select_encoder(settings.acceleration,cancel)
+            high = color.output.bit_depth > 8 or color.output.hdr
+            encoder = (select_hevc(settings.acceleration, cancel, color.pixel_format) if high
+                       else select_encoder(settings.acceleration, cancel))
+            cpu = 'libx265' if high else 'libx264'
+            def attempt(name):
+                result = _render_attempt(info,track,settings,values,store,plan,silent,cancel,progress,name,metadata)
+                result.update(width=plan.width,height=plan.height)
+                if name != cpu and (high or settings.output_color != 'source'):
+                    try:
+                        _validate_product(silent,color.output,out_metadata,result,len(values),cancel)
+                    except ValueError as error:
+                        raise HardwareEncodingError(str(error)) from error
+                return result
             try:
-                report=_render_attempt(info,track,settings,values,store,plan,silent,cancel,progress,encoder,metadata)
-            except HardwareEncodingError:
-                if encoder in ('libx264','libx265'):raise
-                if progress:progress(.12,'编码器不可用，保持时间映射与光流设置并改用CPU编码')
-                if hasattr(store,'rewind'):store.rewind()
-                report=_render_attempt(info,track,settings,values,store,plan,silent,cancel,progress,'libx264',metadata)
+                report = attempt(encoder)
+            except HardwareEncodingError as error:
+                check_cancel(cancel)
+                if encoder == cpu:
+                    raise
+                log.warning('硬件编码 %s 未通过，切换 %s：%s', encoder, cpu, error)
+                if progress:
+                    progress(.12,'硬件编码不可用，按相同色彩与位深改用 CPU 编码')
+                if hasattr(store,'rewind'):
+                    store.rewind()
+                report = attempt(cpu)
                 report['hardware_fallback']=True
+                report['fallbacks'].append(encoder + ' 未通过，已改用 ' + cpu)
             report['source_store_bytes']=store.bytes_written
             report['source_cache_strategy']=store.strategy
             report['source_cache_peak_bytes']=0 if store.strategy=='stream' else store.peak_cache_bytes
@@ -306,7 +349,7 @@ def render_retimed_video(info,track,settings,frame_map,destination,cancel,progre
         began=time.perf_counter();audio=mux_audio(info,track,values,config,silent,finished,folder,cancel)
         report['stage_timing']['audio_seconds']=time.perf_counter()-began
         report.update(width=plan.width,height=plan.height)
-        _validate_product(finished,info,metadata,report,len(values),cancel)
+        _validate_product(finished,color.output,out_metadata,report,len(values),cancel)
         if file_fingerprint(info.path)!=info.fingerprint:raise ValueError('原视频在导出时发生变化，未提交成品')
         _commit(finished,target,overwrite,cancel)
     report.update(path=str(target),frames=len(values),duration=len(values)/info.fps,

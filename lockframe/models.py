@@ -28,6 +28,7 @@ class VideoInfo:
     color_range: str = "unknown"
     mastering_display: str = ""
     content_light: str = ""
+    dynamic_hdr: str = ""  # Only a verified backward-compatible base layer can be exported.
 
 
 @dataclass
@@ -62,6 +63,8 @@ class Settings:
     drift_review: str = 'off'
     tracking_guard: bool = False  # Projects predating v0.7.44 retain their tracker.
 
+    output_color: str = "source"
+
     @classmethod
     def from_dict(cls, values):
         # Retired project fields are inert, including malformed legacy values.
@@ -79,6 +82,8 @@ class Settings:
         return cls(**values)
 
     def validate(self) -> None:
+        if self.output_color not in ("source", "hdr10", "hlg", "sdr"):
+            raise ValueError("未知的输出色彩模式")
         if type(self.tracking_guard) is not bool:
             raise ValueError('无效的增强防漂移设置')
         if not isinstance(self.drift_review,str) or self.drift_review not in ('off','relaxed','standard','strict'):

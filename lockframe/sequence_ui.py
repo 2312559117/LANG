@@ -1,5 +1,6 @@
 """Clip list, selection, ordering and queue controls for the desktop workspace."""
 from dataclasses import replace
+from .hdr_color import clip_color, badge, color_detail
 from pathlib import Path
 import time
 
@@ -256,16 +257,16 @@ class SequenceMixin:
                 old=dict(item.data(Qt.ItemDataRole.UserRole+1) or {})
                 key=self._thumbnails.key(clip);keep=old.get('thumbnail_key')==key
                 state=clip.summary;name=Path(clip.info.path).name
-                data={**old,'name':name,'state':state,'width':clip.info.width,'height':clip.info.height,
+                data={**old,'color_detail':color_detail(clip.info),'color':badge(clip.info),'name':name,'state':state,'width':clip.info.width,'height':clip.info.height,
                       'duration':clip.info.duration,'order':index,'active':clip.id==self.active_clip_id,
                       'thumbnail_key':key,'thumbnail':old.get('thumbnail') if keep else None,
                       'thumbnail_state':old.get('thumbnail_state','loading') if keep else 'loading',
                       'thumbnail_error':old.get('thumbnail_error','') if keep else ''}
                 text=f"{'当前 · ' if clip.id==self.active_clip_id else ''}{index:02d}  {name}\n{state}"
                 if item.text()!=text:item.setText(text)
-                if any(old.get(field)!=data.get(field) for field in ('name','state','width','height','duration','order','active','thumbnail_key','thumbnail_state','thumbnail_error')):
+                if any(old.get(field)!=data.get(field) for field in ('name','color','color_detail','state','width','height','duration','order','active','thumbnail_key','thumbnail_state','thumbnail_error')):
                     item.setData(Qt.ItemDataRole.UserRole+1,data)
-                    item.setToolTip(clip.info.path+'\n'+state+('\n预览图：'+data['thumbnail_error'] if data['thumbnail_error'] else ''))
+                    item.setToolTip(clip.info.path + '\n' + clip_color(clip.info)+'\n'+state+('\n预览图：'+data['thumbnail_error'] if data['thumbnail_error'] else ''))
                 item.setSelected(clip.id in selected)
             del blocker
             self._thumbnail_list_refreshing = False
@@ -292,14 +293,14 @@ class SequenceMixin:
             key = self._thumbnails.key(clip)
             old = previous.get(clip.id, {})
             keep = old.get("thumbnail_key") == key
-            data = {"name": Path(clip.info.path).name, "state": clip.summary,
+            data = {"color_detail": color_detail(clip.info), "color": badge(clip.info), "name": Path(clip.info.path).name, "state": clip.summary,
                     'width':clip.info.width, 'height':clip.info.height, 'duration':clip.info.duration,
                     "order": index, "active": clip.id == self.active_clip_id,
                     "thumbnail_key": key, "thumbnail": old.get("thumbnail") if keep else None,
                     "thumbnail_state": old.get("thumbnail_state", "loading") if keep else "loading",
                     "thumbnail_error": old.get("thumbnail_error", "") if keep else ""}
             item.setData(Qt.ItemDataRole.UserRole + 1, data)
-            item.setToolTip(clip.info.path + "\n" + clip.summary + ("\n预览图："+data["thumbnail_error"] if data["thumbnail_error"] else ""))
+            item.setToolTip(clip.info.path + '\n' + clip_color(clip.info) + "\n" + clip.summary + ("\n预览图："+data["thumbnail_error"] if data["thumbnail_error"] else ""))
             self.clip_list.addItem(item)
             self._thumbnail_items[clip.id] = item
             item.setSelected(clip.id in selected)
@@ -344,7 +345,7 @@ class SequenceMixin:
         data = dict(item.data(Qt.ItemDataRole.UserRole + 1) or {})
         data.update(state=state, active=clip_id == self.active_clip_id, order=index)
         item.setData(Qt.ItemDataRole.UserRole + 1, data)
-        item.setToolTip(clip.info.path + '\n' + state +
+        item.setToolTip(clip.info.path + '\n' + clip_color(clip.info) + '\n' + state +
                         ('\n预览图：' + data['thumbnail_error'] if data.get('thumbnail_error') else ''))
         mode = getattr(self, '_ad_filter_mode', 'all')
         from .ad_workspace import _clip_matches_filter
@@ -365,7 +366,7 @@ class SequenceMixin:
         data.update(thumbnail=None if error else pixmap, thumbnail_state="failed" if error else "ready",
                     thumbnail_error=error)
         item.setData(Qt.ItemDataRole.UserRole + 1, data)
-        item.setToolTip(clip.info.path+"\n"+clip.summary+("\n预览图："+error if error else ""))
+        item.setToolTip(clip.info.path + '\n' + clip_color(clip.info)+"\n"+clip.summary+("\n预览图："+error if error else ""))
 
     def _refresh_queue_mode(self):
         automatic = self.queue_mode.findData(policy.MAX_WORKERS)

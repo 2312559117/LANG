@@ -496,11 +496,23 @@ def clip_thumbnail(clip, width=160, height=90):
         raise ValueError("缩略图尺寸应在 1–1024 像素之间")
     if not 0 <= clip.start <= clip.end < clip.info.frames:
         raise ValueError("素材片段范围无效")
-    reader = FrameReader(clip.info.proxy or clip.info.path)
-    try:
-        frame = reader.read(clip.start)
-    finally:
-        reader.close()
+    if clip.info.hdr and not clip.info.proxy:
+        # Before proxy preparation decode a single tone-mapped still, never raw HDR as BGR8.
+        from .media import preview_tonemap_filter, find_tool
+        from .retime_frames import run_process
+        scale = min(width / clip.info.width, height / clip.info.height)
+        w,h = (max(2, round(x * scale / 2) * 2) for x in (clip.info.width,clip.info.height))
+        pixels = run_process([find_tool('ffmpeg'), '-v','error','-ss',f'{clip.start/clip.info.fps:.10f}',
+            '-i',clip.info.path,'-map','0:v:0','-frames:v','1','-vf',
+            preview_tonemap_filter(clip.info)+f'scale={w}:{h}', '-pix_fmt','bgr24','-f','rawvideo','pipe:1'],
+            threading.Event(), output_limit=4*1024**2,timeout=12)
+        frame = np.frombuffer(pixels,np.uint8).reshape(h,w,3)
+    else:
+        reader = FrameReader(clip.info.proxy or clip.info.path)
+        try:
+            frame = reader.read(clip.start)
+        finally:
+            reader.close()
     source_height, source_width = frame.shape[:2]
     scale = min(width / source_width, height / source_height)
     frame = cv2.resize(frame, (max(1, round(source_width * scale)),

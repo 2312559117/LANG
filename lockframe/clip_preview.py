@@ -23,8 +23,10 @@ def render_preview_clip(info,track,settings,mapping,first,key,folder,cancel,prog
     factor=min(1.,1280/max(report['width'],report['height']))
     width=max(2,round(report['width']*factor/2)*2);height=max(2,round(report['height']*factor/2)*2)
     if progress:progress(.92,'光流片段已渲染，正在生成流畅显示副本')
+    from .media import probe
+    display_info=probe(str(native),cancel) if settings.output_color!='source' else info
     run_ffmpeg(['-i',str(native),'-map','0:v:0','-an','-vf',
-        preview_tonemap_filter(info,opencv_proxy=True)+f'scale={width}:{height},setsar=1',
+        preview_tonemap_filter(display_info,opencv_proxy=True)+f'scale={width}:{height},setsar=1',
         '-frames:v',str(len(mapping)),'-c:v','libx264','-preset','ultrafast','-crf','16','-g','1',
         '-pix_fmt','yuv420p','-map_metadata','-1',str(display)],cancel,len(mapping)/info.fps)
     check_cancel(cancel)

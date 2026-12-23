@@ -44,3 +44,41 @@ def select_encoder(acceleration, cancel):
 
 class HardwareEncodingError(RuntimeError):
     pass
+
+
+def hevc_options(name, quality):
+    common = ['-c:v', name, '-profile:v', 'main10', '-tag:v', 'hvc1']
+    if name == 'hevc_nvenc':
+        return common + ['-preset', 'p5', '-rc', 'vbr', '-cq', str(quality), '-b:v', '0']
+    if name == 'hevc_qsv':
+        return common + ['-preset', 'medium', '-global_quality', str(quality)]
+    if name == 'hevc_amf':
+        return common + ['-quality', 'quality', '-rc', 'cqp', '-qp_i', str(quality), '-qp_p', str(quality)]
+    raise ValueError('未知硬件 HEVC 编码器')
+
+
+def select_hevc(acceleration, cancel, pixel_format):
+    """Require an actual 10-bit encode. Do not subsample 4:2:2/4:4:4 for acceleration."""
+    check_cancel(cancel)
+    if acceleration == 'cpu' or pixel_format != 'yuv420p10le':
+        return 'libx265'
+    ffmpeg = find_tool('ffmpeg')
+    key = (ffmpeg, 'hevc-main10')
+    if key in _verified:
+        return _verified[key]
+    for name in ('hevc_nvenc', 'hevc_amf', 'hevc_qsv'):
+        check_cancel(cancel)
+        try:
+            result = subprocess.run([ffmpeg, '-v','error','-nostdin','-f','lavfi','-i',
+                                     'color=s=640x360:d=0.12,format=p010le', '-frames:v','2',
+                                     *hevc_options(name, 18), '-pix_fmt','p010le','-f','null','-'],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=6, creationflags=NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        check_cancel(cancel)
+        if result.returncode == 0:
+            _verified[key] = name
+            return name
+    _verified[key] = 'libx265'
+    return 'libx265'

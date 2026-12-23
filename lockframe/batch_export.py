@@ -124,7 +124,8 @@ def run_exports(tasks, cancel, progress=None, item=None):
                                       lambda v, text: report(index, task, "导出中", v, text),
                                       overwrite=False)
                 state = "完成"
-                detail=result.get('audio_reason','')
+                detail=' · '.join(filter(None, (result.get('color_label'), result.get('color_note'),
+                                                  result.get('encoder'), result.get('audio_reason'))))
         except Cancelled:
             state = "已取消"
         except Exception as error:

@@ -147,7 +147,9 @@ def check_ms_retime(folder):
         assert probe(hdr_output['path']).content_light=='1000,400'
         config=default_config();config['enabled']=True;config['basic']['speeds']=[2.,.7,1.,.7,2.]
         assert output_frame_map(config,24).shape[0]>0
-        return dict(source_frames=24,slow_frames=48,shared_map=True,source_timeline_retained=True,
+        from .hdr_check import check_color
+        color_checks = check_color(window, directory)
+        return dict(hdr_workflow=color_checks,source_frames=24,slow_frames=48,shared_map=True,source_timeline_retained=True,
             native_dis=single['actual_backend'],flow_pairs=single['flow_pairs'],audio=single['audio_method'],
             batch_snapshot_immutable=True,reverse_muted=True,freeze=True,tracking_unchanged=True,
             editor_transaction=True,stop_frame_flow_preview=True,dual_preview=True,

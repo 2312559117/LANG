@@ -30,6 +30,7 @@ class MediaSource:
     fps: float
     frames: int
     has_audio: bool
+    hdr: bool = False
 
     @classmethod
     def from_info(cls, info):
@@ -50,7 +51,8 @@ class MediaSource:
                  str(proxy), pstat.st_size, pstat.st_mtime_ns,
                  info.fingerprint, fps, frames, bool(info.has_audio))
         identity = hashlib.sha256(json.dumps(stamp, ensure_ascii=False).encode()).hexdigest()
-        return cls(identity, str(path), str(proxy), fps, frames, bool(info.has_audio))
+        hdr = bool(getattr(info, 'hdr', False))
+        return cls(('hdr-' if hdr else '')+identity, str(path), str(proxy), fps, frames, bool(info.has_audio), hdr)
 
 
 @dataclass(frozen=True)
@@ -172,7 +174,7 @@ class _FilmReader:
     """Walk short gaps once, instead of seeking back to the same keyframe."""
 
     def __init__(self, source):
-        self.capture = _open_original(source.path)
+        self.capture = _open_original(source.video_path if source.hdr else source.path)
         self.fps = source.fps
         self.last = None
         self.last_i = None

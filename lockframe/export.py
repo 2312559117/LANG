@@ -78,7 +78,7 @@ def export_video(info: VideoInfo, track: TrackResult, settings: Settings,
         raise ValueError("增强防漂移设置已改变，请重新跟踪")
     if not shape_matches(track, settings):
         raise ValueError("区域形状或顶点已修改，结果已过期，请重新跟踪")
-    if settings.retime.get('enabled') or getattr(info,'hdr',False) or getattr(info,'bit_depth',8) > 8:
+    if settings.output_color != 'source' or settings.retime.get('enabled') or getattr(info,'hdr',False) or getattr(info,'bit_depth',8) > 8:
         from .time_remap_map import output_frame_map
         from .retime_renderer import render_retimed_video
         mapping=output_frame_map(settings.retime or None,track.count)

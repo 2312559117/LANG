@@ -198,7 +198,16 @@ class RetimeMixin:
         self._sync_curve_playheads()
         self.retime_panel.setEnabled(bool(self.info and not self.busy))
         if self.info:
-            codec=f'MP4 / HEVC {self.info.bit_depth} 位' if self.info.hdr or self.info.bit_depth>8 else 'MP4 / H.264'
+            from .hdr_color import output_label, clip_color, compatibility_note
+            mode = self.output_color_combo.currentData()
+            codec = output_label(self.info, mode)
+            note = compatibility_note(self.info, mode)
+            if not note and self.info.hdr:
+                note = '选 SDR 可降低高光亮度，方便在普通屏幕上分享。'
+            if not note and mode in ('hdr10', 'hlg'):
+                note = 'SDR 转 HDR 不会恢复原片中已丢失的亮部细节。'
+            self.color_hint.setText(f'原片  {clip_color(self.info)}\n成片  {codec}\n{note}')
+
             audio='保留首条原片音轨' if self.info.has_audio else '无音轨'
             if self._retime_config.get('enabled'):
                 from .retime_audio import audio_strategy
@@ -210,7 +219,7 @@ class RetimeMixin:
             self.export_audio_hint.setText('从原片渲染；'+audio+'。')
             if hasattr(self,'output_summary'):
                 self.output_summary.setText(codec+' · '+audio)
-                self.output_summary.setToolTip(codec+' · '+audio)
+                self.output_summary.setToolTip(codec+' · '+audio+'\n'+note)
         if self.info and self._retime_config.get('enabled'):
             values=self._retime_map();start,end=self._retime_range()
             self._retime_output_step=min(self._retime_output_step,len(values)-1)
@@ -233,7 +242,7 @@ class RetimeMixin:
         if self.timer.isActive():self._sync_curve_playheads()
         else:self._retime_sync()
         if self.info and self.info.hdr:
-            self.preview_note.setText(self.preview_note.text()+' · HDR 预览映射为 SDR；导出保留原生位深')
+            self.preview_note.setText(self.preview_note.text()+' · 编辑预览为 SDR，原生检查请打开 HDR 双预览')
         if not self._retime_active():return
         values=self._retime_map();start,_=self._retime_range();value=float(values[self._retime_output_step])
         self.preview_note.setText(self.preview_note.text()+f' · 输出 {self._retime_output_step/self.info.fps:.3f}s → 源 {(start+value)/self.info.fps:.3f}s')

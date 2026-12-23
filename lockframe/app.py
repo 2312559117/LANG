@@ -463,7 +463,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         output_layout.addWidget(self.export_button)
         output_layout.addWidget(self.batch_export_button)
         add("export", "04", "导出", output,
-            (("输出尺寸、画质与声音…", lambda: self._open_settings(5)),
+            (("输出色彩、尺寸与画质…", lambda: self._open_settings(5)),
              ("导出全部可导出素材…", lambda: open_export_queue(self, False)),
              ("打开输出目录", self._open_export_folder)))
         sections.addStretch()
@@ -977,6 +977,15 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.export_audio_hint = label("从原片渲染，保留所选片段的声音。", "muted", True)
         layout.addWidget(self.export_audio_hint)
         divider(layout)
+        from .hdr_color import MODES
+        layout.addWidget(label("输出色彩 · 当前素材"))
+        self.output_color_combo = QComboBox()
+        for name, mode in MODES:
+            self.output_color_combo.addItem(name, mode)
+        self.output_color_combo.currentIndexChanged.connect(self._settings_changed)
+        layout.addWidget(self.output_color_combo)
+        self.color_hint = label("默认跟随原片。", "muted", True)
+        layout.addWidget(self.color_hint)
         layout.addWidget(label("输出尺寸"))
         self.resolution_combo = QComboBox()
         for text, value in (("长边 1920", 1920), ("长边 1080", 1080), ("长边 3840", 3840), ("原片尺寸", 0)):
@@ -1017,7 +1026,8 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
                         self.segmented_check.isChecked(), self.segment_frames.value(), self.mesh_compute_check.isChecked(),
                         self._polygon_points, retime=deepcopy(getattr(self,'_retime_config',{})),
                         drift_review=self.drift_review_combo.currentData(),
-                        tracking_guard=self.tracking_guard_check.isChecked())
+                        tracking_guard=self.tracking_guard_check.isChecked(),
+                        output_color=self.output_color_combo.currentData())
 
     def _region_panel(self):
         page = QWidget()
@@ -1284,7 +1294,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
                        self.start_spin, self.end_spin, self.in_button, self.out_button):
             widget.setEnabled(has_info and idle)
         for widget in (self.mode_combo, self.strength_slider, self.zoom_slider, self.aspect_combo,
-                       self.resolution_combo, self.quality_combo):
+                       self.resolution_combo, self.quality_combo, self.output_color_combo):
             widget.setEnabled(has_info and idle)
         is_follow = self.mode_combo.currentData() == "follow"
         self.smoothing_slider.setEnabled(has_info and idle and is_follow)
@@ -1675,6 +1685,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self._region_shape = settings.target_shape
         self._polygon_points = settings.polygon_points
         for combo, data in ((self.mode_combo, settings.mode), (self.aspect_combo, settings.aspect),
+                            (self.output_color_combo, settings.output_color),
                             (self.resolution_combo, settings.resolution), (self.quality_combo, settings.crf),
                             (self.tracking_combo, settings.tracking_mode), (self.shape_combo, settings.target_shape),
                             (self.acceleration_combo, settings.acceleration)):
@@ -2489,6 +2500,14 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self.status_label.setText(message)
         QMessageBox.warning(self, "处理提示", message)
 
+    def _open_hdr_view(self):
+        if self.busy or not (self.info and self.info.hdr):
+            self.status_label.setText("请选中 HDR 素材，待当前任务结束后再打开 HDR 双预览。")
+            return
+        self._stop_play()
+        from .hdr_view import inspect_hdr
+        inspect_hdr(self)
+
     def _export(self):
         if not self.info or not self.track or self.busy:
             return
@@ -2503,6 +2522,11 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             return
         if self.track.lost_frames:
             self._error("请先修正跟丢的位置，再导出视频")
+            return
+        from .hdr_color import compatibility_note
+        note = compatibility_note(self.info, self.output_color_combo.currentData())
+        if note and QMessageBox.question(self, '确认兼容导出', note + '\n继续导出？',
+                                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         self._mark_workflow(3)
         folder = str(self.preferences.value("export_folder", str(Path(self.info.path).parent)))
@@ -2520,7 +2544,9 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
     def _export_done(self, result):
         self.last_export = result["path"]
         self.status_label.setText(f"导出完成 · {result['width']} × {result['height']} · {result['frames']} 帧 · {result['path']}")
-        QMessageBox.information(self, "导出完成", f"稳定视频已保存：\n{result['path']}\n\n可以点击「打开导出文件夹」查看。")
+        details = ' · '.join(filter(None, (result.get('color_label'), result.get('encoder'),
+                                           '硬件不可用，已用 CPU 完成' if result.get('hardware_fallback') else '')))
+        QMessageBox.information(self, "导出完成", f"稳定视频已保存\n{result['path']}\n{details}\n{result.get('color_note','')}")
 
     def _open_export_folder(self):
         if self.last_export:
@@ -2609,7 +2635,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             "快捷键：预览区空格播放/暂停，空格+左键或中键拖动；Ctrl+O 导入，Ctrl+T 裁剪，Ctrl+S 保存。\n"
             "原片缩放只影响查看，不改变导出构图。\n"
             "红色区间必须修正后才能导出。可信度是匹配指标，不保证内容识别正确。\n"
-            "按素材、跟踪、构图、变速、导出操作。变速可关闭；预览不播放声音。变速声音按映射策略处理，倒放和定格静音。HDR 显示映射为 SDR，支持原生 10 位 HDR 导出。")
+            "按素材、跟踪、构图、变速、导出操作。变速可关闭；预览不播放声音。变速声音按映射策略处理，倒放和定格静音。编辑预览映射为 SDR，可在「视图」打开 HDR 双预览。输出色彩支持跟随、HDR10、HLG 和 SDR。")
 
     def _show_about(self):
         QMessageBox.information(self, "关于番茄跟踪", f"番茄跟踪  v{__version__}\n\n"
@@ -2731,6 +2757,7 @@ def main():
     parser.add_argument('--diagnostics-check',metavar='DIRECTORY',help='检查本地日志、诊断包与独立导出')
     parser.add_argument('--sections-check',metavar='DIRECTORY',help='检查独立分段、逐段选区、保存恢复与批量导出')
     parser.add_argument('--simple-check',metavar='DIRECTORY',help='检查简洁工作区、共享播放和主页面分段')
+    parser.add_argument('--hdr-check',metavar='DIRECTORY',help='合成 HDR 导入、双预览、色彩转换及硬件编码自检')
     parser.add_argument('--ms-retime-check',metavar='DIRECTORY',help='检查新版变速、DIS光流、同步预览与单片批量导出')
     parser.add_argument('--performance-check',metavar='DIRECTORY',help='检查疑似漂移复核、短段预渲染和按需导出')
     parser.add_argument('--drift-warning-check',metavar='DIRECTORY',help='检查黄色跟偏预警、持续下降暂停和复核')
@@ -2747,6 +2774,9 @@ def main():
     application.setOrganizationName("Yongzheng")
     application.setFont(QFont("Microsoft YaHei UI", 9))
     get_logger("app").info("界面初始化完成 版本=%s", __version__)
+    if args.hdr_check:
+        from .hdr_check import check_native_screen
+        return check_native_screen(args.hdr_check)
     if args.workflow_complete_check:
         from .workflow_complete_check import run_workflow_complete_check
         return run_workflow_complete_check(args.workflow_complete_check)

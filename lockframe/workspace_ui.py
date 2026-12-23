@@ -77,6 +77,23 @@ class SectionNavigator(QObject):
         self.currentChanged.emit(index)
 
 
+def _draw_color_badge(painter, rect, text, *, list_mode=False):
+    if not text:
+        return
+    painter.save()
+    font=QFont('Microsoft YaHei UI')
+    font.setPixelSize(10)
+    painter.setFont(font)
+    width=min(rect.width()-4, painter.fontMetrics().horizontalAdvance(text)+8)
+    text=painter.fontMetrics().elidedText(text,Qt.TextElideMode.ElideRight,width-4)
+    box=QRect(rect.right()-width if list_mode else rect.left()+2,
+              rect.top()+2 if list_mode else rect.bottom()-17, width, 16)
+    painter.fillRect(box, QColor(16,15,13,218))
+    painter.setPen(QColor('#ffb579' if text!='SDR' else '#d0cdc8'))
+    painter.drawText(box,Qt.AlignmentFlag.AlignCenter,text)
+    painter.restore()
+
+
 class ClipDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         return self.parent().gridSize() if self.parent() is not None and self.parent().property('clipViewMode') == 'grid' else QSize(0, 80)
@@ -118,6 +135,7 @@ class ClipDelegate(QStyledItemDelegate):
             active_font=QFont('Microsoft YaHei UI');active_font.setPixelSize(10);painter.setFont(active_font)
             painter.setPen(QColor('#fff2df'))
             painter.drawText(QRect(thumbnail.left()+2,thumbnail.top()+2,32,16),Qt.AlignmentFlag.AlignCenter,'当前')
+        _draw_color_badge(painter, thumbnail, data.get('color'), list_mode=True)
         duration=duration_text(data.get('duration'))
         if duration!='—':
             badge=QRect(thumbnail.right()-39,thumbnail.bottom()-18,39,18)
@@ -134,7 +152,10 @@ class ClipDelegate(QStyledItemDelegate):
         width,height=data.get('width'),data.get('height')
         detail=f'{width} × {height}   {duration}' if width and height else state
         painter.setPen(QColor('#a8a196'))
-        painter.drawText(QRect(area.x(),area.y()+30,area.width(),21),Qt.AlignmentFlag.AlignVCenter,
+        if data.get('color_detail'):
+            painter.drawText(QRect(area.x(),area.y()+42,area.width(),17),Qt.AlignmentFlag.AlignVCenter,
+                             painter.fontMetrics().elidedText(data['color_detail'],Qt.TextElideMode.ElideRight,area.width()))
+        painter.drawText(QRect(area.x(),area.y()+23,area.width(),19),Qt.AlignmentFlag.AlignVCenter,
                          painter.fontMetrics().elidedText(detail,Qt.TextElideMode.ElideRight,max(10,area.width())))
         painter.restore()
 
@@ -161,6 +182,8 @@ class ClipDelegate(QStyledItemDelegate):
             painter.drawText(photo.adjusted(2,16,-2,-2), Qt.AlignmentFlag.AlignCenter,
                              '预览不可用' if failed else '加载中')
         font = QFont('Microsoft YaHei UI');font.setPixelSize(10);painter.setFont(font)
+        text = ' · '.join(filter(None, (data.get('color'),data.get('color_detail'))))
+        _draw_color_badge(painter, photo, text)
         state = '当前' if data.get('active') else data.get('state', '已添加')
         state = painter.fontMetrics().elidedText(state, Qt.TextElideMode.ElideRight, max(22,photo.width()-48))
         for text, right in ((state, False), (duration_text(data.get('duration')), True)):
@@ -233,11 +256,12 @@ class AssetStatusBar(QFrame):
         self.source_path = info.path if info else None
         self.full_filename = Path(info.path).name if info else "尚未导入素材"
         self.filename_label.setToolTip(str(info.path) if info else "导入视频或打开合成演示")
+        from .hdr_color import clip_color, badge
         self.metadata_label.setText(
-            f"{info.width} × {info.height}   {info.fps:g} fps   {duration_text(info.frames/info.fps)}"
+            f"{info.width} × {info.height}   {info.fps:g} fps   {duration_text(info.frames/info.fps)}   {badge(info)}"
             if info else "分辨率 —   fps —   时长 —")
         self.metadata_label.setToolTip(
-            f'{info.width} × {info.height} · {info.fps:g} fps · {info.frames:,} 帧' + (f' · {context}' if context else '')
+            f'{info.width} × {info.height} · {info.fps:g} fps · {info.frames:,} 帧 · {clip_color(info)}' + (f' · {context}' if context else '')
             if info else '导入素材后显示分辨率、帧率与时长')
         self._elide()
 

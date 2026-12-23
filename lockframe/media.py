@@ -115,15 +115,19 @@ def probe(path: str, cancel: threading.Event | None = None) -> VideoInfo:
     duration = float(video.get("duration", data.get("format", {}).get("duration", 0)))
     if duration <= 0 or width < 32 or height < 32:
         raise ValueError("视频尺寸或时长无效")
+    from .hdr_color import compatible_layer
+    video = compatible_layer(video)
     hdr = video.get("color_transfer") in {"smpte2084", "arib-std-b67"}
     if hdr:
         # HEVC frequently stores mastering/CLL in frame SEI, absent from the
         # stream dictionary. Read one bounded frame, never scan the whole clip.
         video=dict(video,side_data_list=[*video.get('side_data_list',[]),
                                         *first_frame_side_data(path,cancel)])
+        video = compatible_layer(video)
     return VideoInfo(str(Path(path).resolve()), width, height, fps, duration,
                      any(s.get("codec_type") == "audio" for s in streams),
-                     fingerprint=file_fingerprint(path), hdr=hdr, **native_metadata(video))
+                     fingerprint=file_fingerprint(path), hdr=hdr,
+                     dynamic_hdr=video.get('dynamic_hdr', ''), **native_metadata(video))
 
 
 def first_frame_side_data(path, cancel=None):
@@ -197,7 +201,8 @@ def preview_tonemap_filter(info, *, opencv_proxy=False):
     # that matrix, with explicit 709 primaries/transfer, so switching to the
     # FFmpeg full-resolution display does not shift the visible colours.
     matrix='bt470bg' if opencv_proxy else 'bt709'
-    return ('zscale=t=linear:npl=100,format=gbrpf32le,'
+    from .hdr_color import linear_input
+    return (linear_input(info) + ','
             f'tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m={matrix}:r=tv,format=yuv420p,')
 
 
@@ -327,7 +332,7 @@ def import_video(path: str, cancel: threading.Event, progress=None, *, low_prior
     if progress:progress(0.)
     info = probe(path, cancel)
     check_cancel(cancel)
-    digest = hashlib.sha256((info.path + info.fingerprint + ("proxy-hdr-v4" if info.hdr else "proxy-v2")).encode()).hexdigest()[:24]
+    digest = hashlib.sha256((info.path + info.fingerprint + ("proxy-hdr-v5" if info.hdr else "proxy-v2")).encode()).hexdigest()[:24]
     proxy = cache_root() / (digest + ".mp4")
     if not proxy.is_file():
         partial = proxy.with_name(f"{proxy.stem}.{uuid.uuid4().hex}.partial.mp4")
@@ -393,7 +398,7 @@ def prepare_precision_video(info: VideoInfo, cancel: threading.Event, progress=N
     # Round down to even dimensions: never invent detail by upscaling odd sources.
     width = max(2, int(info.width * scale) // 2 * 2)
     height = max(2, int(info.height * scale) // 2 * 2)
-    key = f"{info.path}{info.fingerprint}precision-{'hdr-v3' if info.hdr else 'v1'}:{info.fps:.10f}:{info.frames}:{width}x{height}"
+    key = f"{info.path}{info.fingerprint}precision-{'hdr-v4' if info.hdr else 'v1'}:{info.fps:.10f}:{info.frames}:{width}x{height}"
     digest = hashlib.sha256(key.encode()).hexdigest()[:24]
     proxy = cache_root() / ("precision-" + digest + ".mp4")
 

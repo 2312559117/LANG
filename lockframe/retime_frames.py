@@ -72,11 +72,12 @@ def probe_native(path, cancel):
     streams=json.loads(raw).get('streams',[])
     if not streams:
         raise ValueError('源文件没有视频画面')
-    video=streams[0]
+    from .hdr_color import compatible_layer
+    video=compatible_layer(streams[0])
     if video.get('color_transfer') in ('smpte2084','arib-std-b67'):
         video=dict(video,side_data_list=[*video.get('side_data_list',[]),
                                         *first_frame_side_data(path,cancel)])
-    return video
+    return compatible_layer(video)
 
 
 def canonical_format(name):
@@ -136,7 +137,8 @@ def native_preview_bgr(frame,info,cancel):
             color.extend([flag,str(value)])
     vf='format=bgr24'
     if getattr(info,'hdr',False):
-        vf='zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=bgr24'
+        from .media import preview_tonemap_filter
+        vf=preview_tonemap_filter(info)+'format=bgr24'
     # communicate(input=...) can deadlock without cancellation while native
     # filters run; the watcher kills the child and the finally always reaps it.
     process=subprocess.Popen([find_tool('ffmpeg'),'-v','error','-nostdin','-f','rawvideo',

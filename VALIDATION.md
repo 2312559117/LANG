@@ -2,6 +2,22 @@
 
 项目中的自动化测试覆盖视频导入、预览、跟踪、暂停修正、时间线、构图、导出与本地诊断。运行方式见 README。
 
+## v0.7.47 公开版验证
+
+### 公开源码
+
+在 64 位 Windows 上运行 `pytest -q -rs`，**891 项通过，1 项长时实拍漂移测试跳过**。20 项源码自检全部通过，覆盖导入、跟踪与暂停修正、构图、时间线、分段、变速、HDR 和本地诊断。可查看 [Windows 自动回归](https://github.com/2312559117/LANG/actions/workflows/tests.yml) 和 [便携版构建与自检](https://github.com/2312559117/LANG/actions/workflows/windows-release.yml)。
+
+- HDR 自检生成包含 DV 8.4 配置记录、旋转标记和 AAC 音轨的 HLG MOV。原片与效果同步逐帧、跳转和播放通过。此次离屏测试走 SDR 回退，没有测量屏幕实际亮度。
+- 四种导出均为竖屏 12 帧并保留音轨。跟随原片、HLG、HDR10 使用 10 位 HEVC，SDR 使用 8 位 H.264。检查覆盖色彩标记、硬件失败后 CPU 重试、批量参数快照和修改输出色彩时保留轨迹。
+
+### 同版开发构建的补充检查
+
+- 使用真实 SDR 汽车素材，按相同选区重跑前 485 帧。位置、跟踪框、置信度与状态和 v0.7.46 逐帧一致。这只能说明这段素材的结果没有改变，没有逐帧人工标注漂移误差。
+- 用转制的竖屏 HLG 样片复测四种输出，均为 1080 × 1920、120 帧，音视频时长均为 2.002 秒，带 AAC 音轨。NVIDIA NVENC 通过四种输出。另测 AMD AMF 和部分小尺寸素材的 CPU 回退。未做 Intel QSV 实机验收。
+
+模拟素材不含相机生成的逐帧 RPU，成片不保留 Dolby Vision 或 HDR10+ 动态元数据。真实 iPhone 直拍长镜头、可变帧率音画同步和手机回放仍待验收。详见 [HDR 使用指南](documentation/hdr-v0.7.47.md)。
+
 ## v0.7.46 公开版验证
 
 Windows 公开版源码在本地运行 `pytest -q -rs`，**871 项通过，1 项长时实拍漂移测试跳过**。19 项源码自检全部通过，覆盖自动选择跟踪方法、旧工程迁移、暂停修正、分段、导入、导出和诊断等。可查看 [Windows 自动回归](https://github.com/2312559117/LANG/actions/workflows/tests.yml) 和 [便携版构建与自检](https://github.com/2312559117/LANG/actions/workflows/windows-release.yml)。
