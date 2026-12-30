@@ -30,6 +30,11 @@ class Timebar(QWidget):
         self._layer_visible=dict(mark=False,correction=True,video=True,audio=False)
         self._media_source=None;self._media_service=None;self._media_result=None;self._media_pixmaps=()
         self._media_key=None;self._media_dpr=None;self._media_error='';self._media_revision=0;self._media_busy=False
+        self._drag_seek_timer = QTimer(self)
+        self._drag_seek_timer.setSingleShot(True)
+        self._drag_seek_timer.setInterval(22)
+        self._drag_seek_timer.timeout.connect(self._deliver_drag_seek)
+        self._pending_seek = self._last_drag_seek = None
         self._media_timer=QTimer(self);self._media_timer.setSingleShot(True);self._media_timer.setInterval(120)
         self._media_timer.timeout.connect(self._request_media)
         self.setToolTip('标尺点击/拖动定位；Alt+滚轮缩放，中键/手形平移，F适配。\n标尺细条：独立播放范围；跟踪框条：处理范围；菱形：人工修正关键帧。\n眼睛仅切换时间轴内容显示，不改变导出；音频波形来自原片，预览暂不播放声音。\nDelete仅删修正关键帧，不删视频帧。')
@@ -138,6 +143,7 @@ class Timebar(QWidget):
         self._media_revision+=1;self._base_token=None;self.update()
 
     def close_media(self):
+        self.cancel_drag()
         self._media_timer.stop();self._media_source=None;self._media_key=None
         self._media_result=None;self._media_pixmaps=()
         if self._media_service:self._media_service.close();self._media_service=None
@@ -494,12 +500,12 @@ class Timebar(QWidget):
         if kind in ('pan','scroll'):
             factor=1/self.scale if kind=='pan' else -max(1,self.frames)/self.span
             self.state['scroll']=self._drag[2]-(x-self._drag[1])*factor;self._clamp_view();self.viewChanged.emit();self._schedule_media()
-        elif kind=='seek':self.seek.emit(self.frame_at(x))
+        elif kind=='seek':self._queue_drag_seek(self.frame_at(x))
         elif kind=='trim':
             side=self._drag[1];a,b=self._drag[2];frame=max(0,min(self.frames,round(self.at(x))))
             self._ghost=(min(frame,b-1),b) if side==0 else (a,max(a+1,frame))
             edge=self._ghost[0] if side==0 else self._ghost[1]-1
-            self.seek.emit(edge)
+            self._queue_drag_seek(edge)
         elif kind=='range':
             side=self._drag[1];a,b=self._drag[2];frame=max(0,min(self.frames,round(self.at(x))))
             self._ghost=(min(frame,b-1),b) if side==0 else (a,max(a+1,frame))
@@ -523,7 +529,23 @@ class Timebar(QWidget):
             self.setToolTip(f'移动 {len(chosen)} 个修正关键帧：{delta:+d} 帧；松开提交，Esc取消；Ctrl关闭吸附')
         self.update()
 
+    def _queue_drag_seek(self, frame):
+        # Keep the drag overlay responsive. Decode the first requested frame
+        # immediately, then only the latest frame of each burst of mouse events.
+        self._pending_seek = frame
+        if not self._drag_seek_timer.isActive():
+            self._deliver_drag_seek()
+
+    def _deliver_drag_seek(self):
+        frame, self._pending_seek = self._pending_seek, None
+        if self._drag and frame is not None and frame != self._last_drag_seek:
+            self._last_drag_seek = frame
+            self._drag_seek_timer.start()
+            self.seek.emit(frame)
+
     def mouseReleaseEvent(self,event):
+        if not self._drag:return
+        self._deliver_drag_seek()
         if not self._drag:return
         drag,ghost=self._drag,self._ghost
         selected=set(self.selected)
@@ -536,6 +558,8 @@ class Timebar(QWidget):
             self.operation.emit('move',(drag[3],ghost))
 
     def cancel_drag(self):
+        self._drag_seek_timer.stop()
+        self._pending_seek = self._last_drag_seek = None
         if self._drag and self._drag[0]=='box':self.selected=self._drag[2]
         self._drag=None;self._ghost=None;self._selection=None;self._snap=None;self.update()
 

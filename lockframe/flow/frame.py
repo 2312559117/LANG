@@ -97,7 +97,7 @@ class YuvFrame:
         for plane, shape in zip(values, expected):
             if plane.ndim != 2 or plane.shape != shape or plane.dtype != self.format.dtype:
                 raise ValueError("原生YUV平面的形状或整数位深不匹配")
-            if self.format.depth < self.format.storage_bits and np.any(plane > self.format.max_value):
+            if self.format.depth < self.format.storage_bits and int(plane.max()) > self.format.max_value:
                 raise ValueError("原生YUV样本超出声明位深")
             if self.format.shift and np.any(plane & ((1 << self.format.shift) - 1)):
                 raise ValueError("高位对齐YUV样本含无效低位")

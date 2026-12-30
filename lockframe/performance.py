@@ -93,6 +93,7 @@ class GrayFrameCache:
         self.bytes = self.peak_bytes = self.hits = self.misses = 0
         self.last_pressure_check = 0.
         self.max_frames = None
+        self.analysis_lut = None
 
     def read(self, index):
         check_cancel(self.cancel)
@@ -110,6 +111,8 @@ class GrayFrameCache:
             self.items.move_to_end(index)
             return self.items[index]
         frame = cv2.cvtColor(self.reader.read(index), cv2.COLOR_BGR2GRAY)
+        if self.analysis_lut is not None:
+            frame = cv2.LUT(frame, self.analysis_lut)
         self.frame_bytes = frame.nbytes
         self.misses += 1
         if frame.nbytes <= self.capacity:

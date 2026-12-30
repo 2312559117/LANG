@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 import os
+import errno
 import re
 import subprocess
 from .video_pipe import open_raw_process
@@ -47,7 +48,28 @@ def validate_frame_map(frame_map,source_count):
     return result
 
 
-def transform_frame(frame,matrix,width,height):
+class _WarpBuffers:
+    """Per-encoder scratch storage. Finished frames never share these float buffers."""
+    def __init__(self, source, width, height):
+        self.pixels = None
+        samples = source.width * source.height + width * height
+        if samples * 4 <= 64 * 1024**2:
+            try:
+                self.pixels = np.empty(samples, dtype=np.float32)
+            except MemoryError:
+                pass
+
+    def planes(self, plane, shape):
+        size = shape[0] * shape[1]
+        if self.pixels is None:
+            return plane.astype(np.float32), None
+        src = self.pixels[:plane.size].reshape(plane.shape)
+        dst = self.pixels[plane.size:plane.size+size].reshape(shape)
+        np.copyto(src, plane)
+        return src, dst
+
+
+def transform_frame(frame,matrix,width,height,*,buffers=None):
     """Apply the same measured source transform to luma and chroma centres."""
     from .flow.frame import YuvFrame
     transform=np.eye(3,dtype=np.float64)
@@ -64,11 +86,15 @@ def transform_frame(frame,matrix,width,height):
         # Float sampling followed by explicit native-depth quantization avoids
         # unsigned-16 clipping at 65535 instead of e.g. the 10-bit maximum 1023.
         shift=frame.format.shift
-        source=plane.astype(np.float32)/(1<<shift)
-        warped=cv2.warpAffine(source,mapped,(shape[1],shape[0]),flags=cv2.INTER_CUBIC,
+        source, dst = buffers.planes(plane, shape) if buffers else (plane.astype(np.float32), None)
+        if shift:
+            source /= 1 << shift
+        warped=cv2.warpAffine(source,mapped,(shape[1],shape[0]),dst=dst,flags=cv2.INTER_CUBIC,
                               borderMode=cv2.BORDER_REPLICATE)
-        quantized=np.rint(np.clip(warped,0,max_value)).astype(frame.format.dtype)
-        if shift:quantized=quantized<<shift
+        np.clip(warped, 0, max_value, out=warped)
+        np.rint(warped, out=warped)
+        quantized=warped.astype(frame.format.dtype)
+        if shift:quantized <<= shift
         planes.append(quantized)
     return YuvFrame(tuple(planes),frame.format)
 
@@ -99,6 +125,8 @@ def _x265_metadata(info,metadata):
     for field,option in (('color_primaries','colorprim'),('color_transfer','transfer'),('color_space','colormatrix')):
         value=_color_value(info,metadata,field)
         if value is not None:values.append(option+'='+value)
+    if _color_value(info, metadata, 'color_range') == 'pc':
+        values.append('range=full')
     mastering=getattr(info,'mastering_display','') or ''
     light=getattr(info,'content_light','') or ''
     if mastering:
@@ -123,6 +151,17 @@ def _scene_cut(left,right):
     # Conservative rejection, rather than a promise of comprehensive scene-cut
     # detection. Native flow/vector validation remains an additional gate.
     return float(np.mean(np.abs(a-b)))>.45
+
+
+def _write_native_frame(stream, frame):
+    # Planar output already has the byte order expected by FFmpeg.
+    if frame.format.name != frame.format.canonical_name:
+        chunks = (frame.to_bytes(),)
+    else:
+        chunks = (memoryview(np.ascontiguousarray(p)).cast('B') for p in frame.planes)
+    for chunk in chunks:
+        if stream.write(chunk) != len(chunk):
+            raise OSError("视频编码管道写入不完整")
 
 
 def _render_attempt(info,track,settings,frame_map,store,plan,silent,cancel,progress,encoder,metadata):
@@ -159,12 +198,14 @@ def _render_attempt(info,track,settings,frame_map,store,plan,silent,cancel,progr
     timing=dict(warp_seconds=0.,synthesis_seconds=0.,encode_write_seconds=0.)
     boundaries={int(s['start'])-track.start for s in track.performance.get('tracking_sections',[]) if int(s['start']) > track.start}
     boundaries.update(int(s['end'])-track.start+1 for s in track.performance.get('tracking_sections',[]) if int(s['end']) < track.end)
+    buffers = _WarpBuffers(store, plan.width, plan.height)
+    read_source = getattr(store, 'read_view', store.read)
     def read(index):
         if index in warped:
             warped.move_to_end(index)
             return warped[index]
-        original=store.read(index);began=time.perf_counter()
-        frame=transform_frame(original,plan.matrices[index],plan.width,plan.height)
+        original=read_source(index);began=time.perf_counter()
+        frame=transform_frame(original,plan.matrices[index],plan.width,plan.height,buffers=buffers)
         timing['warp_seconds']+=time.perf_counter()-began
         warped[index]=frame
         while len(warped)>2:warped.popitem(last=False)
@@ -201,7 +242,8 @@ def _render_attempt(info,track,settings,frame_map,store,plan,silent,cancel,progr
                             began=time.perf_counter();frame=pair.compose(alpha)
                             timing['synthesis_seconds']+=time.perf_counter()-began
                     began=time.perf_counter()
-                    try:process.stdin.write(frame.to_bytes())
+                    try:
+                        _write_native_frame(process.stdin, frame)
                     except (BrokenPipeError,OSError) as error:
                         check_cancel(cancel)
                         raise HardwareEncodingError('变速视频编码器提前退出，请检查输出格式、磁盘空间和驱动') from error
@@ -241,21 +283,41 @@ def _render_attempt(info,track,settings,frame_map,store,plan,silent,cancel,progr
 
 
 def _commit(finished,target,overwrite,cancel):
-    """Stage beside destination; only a fully copied movie can become a product."""
-    target=Path(target);staging=target.with_name(f'.{target.stem}.{uuid.uuid4().hex}.partial.mp4')
+    """Publish the verified private render atomically. Copy only across volumes."""
+    finished, target = Path(finished), Path(target)
+    def publish(path):
+        check_cancel(cancel)
+        if overwrite:
+            os.replace(path, target)
+        elif os.name == 'nt':
+            os.rename(path, target)
+        else:
+            os.link(path, target)  # no clobber; render temp cleanup owns the input
+    check_cancel(cancel)
+    if finished.stat().st_dev == target.parent.stat().st_dev:
+        with finished.open('r+b') as stream:
+            os.fsync(stream.fileno())
+        try:
+            publish(finished)
+            return
+        except OSError as error:
+            if error.errno != errno.EXDEV and getattr(error, 'winerror', None) != 17:
+                raise
+    staging=target.with_name(f'.{target.stem}.{uuid.uuid4().hex}.partial.mp4')
+    created = False
     try:
-        with Path(finished).open('rb') as source,staging.open('xb') as output:
+        with finished.open('rb') as source,staging.open('xb') as output:
+            created = True
             while True:
                 check_cancel(cancel);chunk=source.read(1024*1024)
                 if not chunk:break
-                output.write(chunk)
+                if output.write(chunk) != len(chunk):
+                    raise OSError("导出文件写入不完整")
             output.flush();os.fsync(output.fileno())
-        check_cancel(cancel)
-        if overwrite:os.replace(staging,target)
-        elif os.name=='nt':os.rename(staging,target)
-        else:os.link(staging,target);staging.unlink()
+        publish(staging)
     finally:
-        staging.unlink(missing_ok=True)
+        if created:
+            staging.unlink(missing_ok=True)
 
 
 def _validate_product(path,info,metadata,report,frame_count,cancel):
@@ -271,6 +333,13 @@ def _validate_product(path,info,metadata,report,frame_count,cancel):
     actual_depth=parse_format(canonical_format(actual.get('pix_fmt',''))).depth
     if actual_depth!=report['bit_depth']:
         raise ValueError('编码器改变了原生采样位深，未提交成品')
+    if report.get('color_mode', 'source') == 'source' and report.get('pixel_format') == 'yuv422p10le':
+        if canonical_format(actual.get('pix_fmt', '')) != 'yuv422p10le':
+            raise ValueError('相机素材的 10 位 4:2:2 采样发生改变，未提交成品')
+        for field in ('color_range', 'color_primaries', 'color_transfer', 'color_space'):
+            expected = _color_value(info, metadata, field)
+            if expected is not None and actual.get(field) != expected:
+                raise ValueError('相机原片色彩标记未保留，未提交成品：' + field)
     if report['hdr'] or report.get('color_mode', 'source') != 'source':
         native = native_metadata(actual)
         for key in ('mastering_display','content_light'):
@@ -342,6 +411,7 @@ def render_retimed_video(info,track,settings,frame_map,destination,cancel,progre
             report['source_cache_strategy']=store.strategy
             report['source_cache_peak_bytes']=0 if store.strategy=='stream' else store.peak_cache_bytes
             report['source_window_peak_bytes']=store.peak_cache_bytes if store.strategy=='stream' else 0
+            report['source_prefetch_bytes']=getattr(store,'prefetch_bytes',0)
             report['source_frames_delivered']=store.decoded_frames
             report['stage_timing']['decode_seconds']=store.decode_seconds
         check_cancel(cancel)

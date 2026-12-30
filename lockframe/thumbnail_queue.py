@@ -146,8 +146,9 @@ class ThumbnailQueue(QObject):
 
     def set_paused(self, paused):
         with self._condition:
-            self._paused=paused
-            self._start()
+            if self._paused != paused:
+                self._paused=paused
+                self._start()
 
     def statistics(self):
         with self._condition:

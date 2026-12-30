@@ -130,7 +130,7 @@ def open_export_queue(window, selected=True):
         return
     from .hdr_color import compatibility_note
     notes = sorted({compatibility_note(clip.info, clip.settings.output_color)
-                    for clip, task in zip(clips, tasks) if clip.info.dynamic_hdr and not task.reason})
+                    for clip, task in zip(clips, tasks) if not task.reason} - {''})
     if notes and QMessageBox.question(window, '确认批量兼容导出', '\n'.join(notes) + '\n继续导出？',
                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
         return

@@ -198,10 +198,10 @@ class RetimeMixin:
         self._sync_curve_playheads()
         self.retime_panel.setEnabled(bool(self.info and not self.busy))
         if self.info:
-            from .hdr_color import output_label, clip_color, compatibility_note
+            from .hdr_color import output_label, clip_color, compatibility_note, camera_hint
             mode = self.output_color_combo.currentData()
             codec = output_label(self.info, mode)
-            note = compatibility_note(self.info, mode)
+            note = compatibility_note(self.info, mode) or camera_hint(self.info, mode)
             if not note and self.info.hdr:
                 note = '选 SDR 可降低高光亮度，方便在普通屏幕上分享。'
             if not note and mode in ('hdr10', 'hlg'):

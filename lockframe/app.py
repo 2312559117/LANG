@@ -1444,7 +1444,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
             self.status_label.setText("已切换普通跟踪 · 保留关键帧，请重新跟踪")
 
     def _switch_preview(self, analysis_info):
-        reader = FrameReader(analysis_info.proxy, interactive=True)
+        reader = FrameReader(analysis_info.proxy, interactive=True, preview_cache=self._preview_frames)
         if self.reader:
             self.reader.close()
         self.reader = reader
@@ -1577,7 +1577,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         if not self._switching_clip:
             self._stash_clip()
         self._retrack_previous = None
-        reader = FrameReader(info.proxy, interactive=True)
+        reader = FrameReader(info.proxy, interactive=True, preview_cache=self._preview_frames)
         if self.reader:
             self.reader.close()
         self.info = info
@@ -1720,16 +1720,30 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         if not self.info or not self.reader:
             return
         index = max(0, min(self.info.frames - 1, int(index)))
+        preview_started = time.perf_counter()
+        was_playing = self.timer.isActive()
+        try:
+            if hasattr(self.reader, 'set_playback'):
+                self.reader.set_playback(was_playing, self.frame_index)
+            frame = self.reader.read(index)
+        except Exception as error:
+            # A decoder failure must not put an old picture under a new frame
+            # number. Correction anchors must stay on the visible picture.
+            self._stop_play()
+            self.timeline.blockSignals(True)
+            self.timeline.setValue(self.frame_index)
+            self.timeline.blockSignals(False)
+            self.status_label.setText(str(error))
+            self._update_strip()
+            return
         self.frame_index = index
         self._retime_source_seek(index)
         self.timeline.blockSignals(True)
         self.timeline.setValue(index)
         self.timeline.blockSignals(False)
-        preview_started = time.perf_counter()
-        was_playing = self.timer.isActive()
         try:
-            self.frame = self.reader.read(index)
-            self._show_current()
+            self.frame = frame
+            self._show_current(frame_only=True)
         except Exception as error:
             self._stop_play()
             self.status_label.setText(str(error))
@@ -1779,7 +1793,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
         self._seek(self.frame_index + direction)
 
 
-    def _show_current(self):
+    def _show_current(self, *, frame_only=False):
         if self.frame is None or not self.info:
             return
         box, confidence, state = None, None, ""
@@ -1860,7 +1874,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
 
         if getattr(self, '_ad_installed', False):
             from .ad_workspace import ad_sync
-            ad_sync(self, playback=self.timer.isActive())
+            ad_sync(self, playback=self.timer.isActive(), frame_only=frame_only)
         self._retime_show_current()
         self.preview_note.setToolTip(self.preview_note.text())
         if not self.busy:self._refresh_drift_warning()
@@ -1983,6 +1997,8 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
     def _stop_play(self):
         playing = self.timer.isActive()
         self.timer.stop()
+        if playing and hasattr(self.reader, 'set_playback'):
+            self.reader.set_playback(False, self.frame_index)
         stats = getattr(self, '_playback_stats', None)
         self._playback_stats = None
         if stats and stats['frames']:
@@ -2716,6 +2732,7 @@ class MainWindow(WorkspaceFeaturesMixin, RetimeMixin, SectionsMixin, RegionMixin
                 self.setEnabled(False);QTimer.singleShot(80,self.close);event.ignore();return
         if self.reader:
             self.reader.close()
+        self._preview_frames.clear()
         self._original_preview.close()
         self._quick_preview.loader.close()
         self._retime_debounce.stop()
@@ -2757,6 +2774,7 @@ def main():
     parser.add_argument('--diagnostics-check',metavar='DIRECTORY',help='检查本地日志、诊断包与独立导出')
     parser.add_argument('--sections-check',metavar='DIRECTORY',help='检查独立分段、逐段选区、保存恢复与批量导出')
     parser.add_argument('--simple-check',metavar='DIRECTORY',help='检查简洁工作区、共享播放和主页面分段')
+    parser.add_argument('--camera-check', metavar='DIRECTORY', help='佳能 R8 相机格式与跟踪自检')
     parser.add_argument('--hdr-check',metavar='DIRECTORY',help='合成 HDR 导入、双预览、色彩转换及硬件编码自检')
     parser.add_argument('--ms-retime-check',metavar='DIRECTORY',help='检查新版变速、DIS光流、同步预览与单片批量导出')
     parser.add_argument('--performance-check',metavar='DIRECTORY',help='检查疑似漂移复核、短段预渲染和按需导出')
@@ -2774,6 +2792,9 @@ def main():
     application.setOrganizationName("Yongzheng")
     application.setFont(QFont("Microsoft YaHei UI", 9))
     get_logger("app").info("界面初始化完成 版本=%s", __version__)
+    if args.camera_check:
+        from .camera_check import run
+        return run(args.camera_check)
     if args.hdr_check:
         from .hdr_check import check_native_screen
         return check_native_screen(args.hdr_check)

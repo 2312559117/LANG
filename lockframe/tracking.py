@@ -727,7 +727,11 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
     # existing 1280-pixel H.264 proxy shifted the reference trajectory by
     # several pixels. Ordinary v2 and the detail solver can use source frames
     # when indexing matches. Other modes keep their established inputs.
-    source_frames = mstrack_v2 and not info.hdr
+    # Long-GOP 4:2:2 camera HEVC is unreliable for random OpenCV source seeks.
+    # Use the verified FFmpeg CFR proxy in either direction, including resume.
+    from .camera import analysis_profile, contrast_lut
+    camera_input = analysis_profile(info)
+    source_frames = mstrack_v2 and not info.hdr and not camera_input
     try:
         reader = GrayFrameCache(info.path if source_frames else info.proxy, options, cancel)
     except (ValueError, cv2.error):
@@ -745,6 +749,11 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
             reader.close()
             reader = GrayFrameCache(info.proxy, options, cancel)
             source_frames = False
+    if camera_input in ("log-contrast-v1", "flat-422-v1"):
+        reader.analysis_lut = contrast_lut()
+    if camera_input:
+        log.info("相机分析 机型=%s 输入=%s 像素=%s 帧率=%.5f", getattr(info, "camera_model", "") or "未标注",
+                 camera_input, info.pixel_format, info.fps)
     reader.max_frames = segment_frames if segmented_tracking else None
     matcher = TemplateMatcher(options.acceleration) if mode == "precision" else None
     log.info("开始跟踪 模式=%s 形状=%s 帧=%d..%d 关键帧=%s 设备=%s",
@@ -767,6 +776,9 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
         from .detail_motion import AUTO_REVISION
         revision = AUTO_REVISION
         reference_revision = 9
+    if camera_input:
+        # Also used in disk checkpoints, continuation and result-level reuse.
+        reference_revision = f"{reference_revision}:{camera_input}"
     continuation_signature = {
         "source_identity": source_identity(info), "range": (start, end), "mode": mode,
         "anchors": {frame: tuple(anchors[frame]) for frame in active},
@@ -988,6 +1000,8 @@ def _track_video(info, anchors, start, end, cancel, progress, mode, options, sha
                               "segmented_tracking": segmented_tracking, "segment_frames": segment_frames,
                               "confidence_mesh": confidence_mesh, "complete": bool(complete)}
         result.performance["tracking_guard"] = tracking_guard
+        if camera_input:
+            result.performance.update(camera_input=camera_input, motion_input=motion_input)
         if auto_guard:
             result.performance.update(motion_input=motion_input, detail_walks=detail_walks)
             result.performance["backend"] += " · 增强防漂移"

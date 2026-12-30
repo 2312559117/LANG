@@ -359,7 +359,7 @@ def ad_resize(w):
     w.sync_label.setVisible(w.central_preview.width() >= (850 if w.info and w.info.hdr else 720))
 
 
-def ad_sync(w, *, playback=False):
+def ad_sync(w, *, playback=False, frame_only=False):
     if not getattr(w,'_ad_installed',False):return
     for transport in w.monitor_transports:transport.sync()
     background_busy=w.busy or w.timer.isActive()
@@ -380,10 +380,10 @@ def ad_sync(w, *, playback=False):
         w._ad_progress_state=progress.state
         progress.set_expanded(False)
     progress.show()
-    if hasattr(w.strip,'set_media'):w.strip.set_media(w.info)
+    if not frame_only and hasattr(w.strip,'set_media'):w.strip.set_media(w.info)
     w.hdr_view_button.setVisible(bool(w.info and w.info.hdr))
     w.hdr_view_button.setEnabled(not w.busy)
     w.status_label.setToolTip(w.status_label.text()+'\n'+w.preview_note.text())
     w.track_legend.hide()
     w.sync_label.setText('原片 / 效果预览  |  同步播放')
-    ad_resize(w)
+    if not frame_only:ad_resize(w)

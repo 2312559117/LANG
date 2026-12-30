@@ -6,7 +6,7 @@ import numpy as np
 from pathlib import Path
 import hashlib,json,re,shutil,time,uuid,math
 from .media import check_cancel
-from .sequence import encode_sequence, encode_track_result, read_sequence
+from .sequence import sequence_parts, encode_track_result, read_sequence
 from .workspace_data import atomic_json,data_root
 
 MAX_MEMORY=64*1024**2
@@ -109,14 +109,17 @@ class TrackEncodingCache:
         return encoded
 
 
-def _verified_generation(folder, entry):
+def _verified_generation(folder, entry, cancel=None):
     path = _generation(folder, entry["file"])
     if path.stat().st_size > 100 * 1024**2:
         raise ValueError("自动保存文件过大")
     with path.open("rb") as stream:
         digest = hashlib.sha256()
-        for block in iter(lambda: stream.read(1024**2), b""):
-            digest.update(block)
+        block = memoryview(bytearray(256 * 1024))
+        while size := stream.readinto(block):
+            if cancel is not None:
+                check_cancel(cancel)
+            digest.update(block[:size])
     if digest.hexdigest() != entry["sha256"]:
         raise ValueError("自动保存校验失败")
     digest.update(json.dumps(entry["view"], sort_keys=True, ensure_ascii=False, allow_nan=False).encode())
@@ -131,8 +134,9 @@ def save_sequence(path, encoded):
     written = False
     try:
         with stream:
-            if stream.write(encoded) != len(encoded):
-                raise OSError("自动保存写入不完整，已保留上次记录")
+            for part in encoded if isinstance(encoded, list) else (encoded,):
+                if stream.write(part) != len(part):
+                    raise OSError("自动保存写入不完整，已保留上次记录")
         written = True
     finally:
         if not written:
@@ -153,7 +157,7 @@ def write_workspace(clips, view, folder, cancel, progress=None, *, track_cache=N
             if candidate is None:
                 continue
             try:
-                _verified_generation(folder, candidate)
+                _verified_generation(folder, candidate, cancel)
             except (OSError, ValueError):
                 continue
             prior_entry = candidate
@@ -166,25 +170,47 @@ def write_workspace(clips, view, folder, cancel, progress=None, *, track_cache=N
 
     # Hash once before creating any files. Identical requests leave both
     # generations and their timestamps untouched, even after an app restart.
-    content = encode_sequence(clips, encode_track=encode)
+    parts = sequence_parts(clips, encode_track=encode)
     check_cancel(cancel)
-    checksum = hashlib.sha256(content)
+    size = sum(map(len, parts))
+    checksum = hashlib.sha256()
+    for part in parts:
+        checksum.update(part)
     sha256 = checksum.hexdigest()
     checksum.update(view_bytes)
     digest = checksum.hexdigest()
-    if len(content) > MAX_DISK:
+    if size > MAX_DISK:
         raise OSError("自动保存超过空间上限，请在恢复管理中清理不需要的旧记录")
     if (previous and prior_entry is previous["latest"] and prior_entry["digest"] == digest
             and prior_entry["sha256"] == sha256):
-        return dict(saved=False, time=prior_entry["time"], folder=str(folder))
+        return dict(saved=False, time=prior_entry["time"], folder=str(folder), bytes_written=0)
+
+    # Rotate two independently verified generations when only the selection,
+    # zoom or editor view changed. Never alias both recovery slots to one file.
+    backup = previous.get("previous") if previous else None
+    if (backup and prior_entry is previous["latest"] and
+            backup["file"] != prior_entry["file"] and backup["sha256"] == sha256):
+        try:
+            reusable = _verified_generation(folder, backup, cancel)
+        except (OSError, ValueError):
+            pass  # The last good generation remains the fallback for a fresh save.
+        else:
+            stamp = time.time()
+            entry = dict(backup, digest=digest, view=view, time=stamp, count=len(clips),
+                         names=[Path(clip.info.path).name for clip in clips[:3]])
+            check_cancel(cancel)
+            atomic_json(folder / "manifest.json", dict(previous, clean=False, acknowledged=False,
+                                                        latest=entry, previous=prior_entry))
+            return dict(saved=True, time=stamp, folder=str(folder), file=str(reusable), bytes_written=0)
 
     used = sum(path.stat().st_size for path in folder.parent.glob("*/*.locksequence") if path.is_file())
-    if used + len(content) > MAX_DISK:
+    if used + size > MAX_DISK:
         raise OSError("自动保存空间接近1 GiB上限，请在恢复管理中清理不需要的旧记录")
     if shutil.disk_usage(folder).free < 256 * 1024**2:
         raise OSError("磁盘空间不足256 MiB，已保留上次自动保存")
     generation = folder / (uuid.uuid4().hex + ".locksequence")
-    save_sequence(generation, content)
+    check_cancel(cancel)
+    save_sequence(generation, parts)
     committed = False
     try:
         check_cancel(cancel)
@@ -204,7 +230,7 @@ def write_workspace(clips, view, folder, cancel, progress=None, *, track_cache=N
                 except OSError as error:
                     from .logging import get_logger
                     get_logger("autosave").warning("新快照已提交，旧代暂未清理 %s", error)
-        return dict(saved=True, time=stamp, folder=str(folder), file=str(generation))
+        return dict(saved=True, time=stamp, folder=str(folder), file=str(generation), bytes_written=size)
     finally:
         if not committed:
             generation.unlink(missing_ok=True)

@@ -136,7 +136,9 @@ def _export_video(info, track, settings, destination, cancel, progress, encoder_
                             check_cancel(cancel)
                             result = cv2.warpAffine(frame, plan.matrices[absolute - track.start],
                                 (plan.width, plan.height), dst=output, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                            try: encoder.stdin.write(memoryview(result).cast("B"))
+                            try:
+                                if encoder.stdin.write(memoryview(result).cast("B")) != result.nbytes:
+                                    raise OSError("视频编码管道写入不完整")
                             except OSError as error:
                                 check_cancel(cancel)
                                 raise HardwareEncodingError("编码器异常退出，请检查磁盘空间和输出路径") from error
@@ -169,6 +171,10 @@ def _export_video(info, track, settings, destination, cancel, progress, encoder_
             ], cancel, duration,
                 (lambda value: progress(.9 + .09 * value, "正在保留原片声音")) if progress else None)
         else: silent.replace(finished)
+        check_cancel(cancel)
+        from .retime_renderer import _validate_product
+        _validate_product(finished, info, {}, dict(width=plan.width, height=plan.height,
+                                                  bit_depth=8, hdr=False), track.count, cancel)
         check_cancel(cancel)
         if file_fingerprint(info.path) != info.fingerprint:
             raise ValueError("原视频在导出期间已被修改，未保存成品")

@@ -23,7 +23,7 @@ def read_original_frames(info, indices, cancel):
     # Match import/export's fps filter exactly, including VFR conversion. Input
     # -ss/native CAP_PROP_POS_FRAMES can select a different source instant.
     select = '+'.join(f'eq(n\\,{i})' for i in indices)
-    vf = (preview_tonemap_filter(info) + f'fps={info.fps:.10f},select={select},'
+    vf = (f'fps={info.fps:.10f},select={select},' + preview_tonemap_filter(info) +
           f'scale={info.width}:{info.height},setsar=1')
     command = [find_tool('ffmpeg'), '-hide_banner', '-loglevel', 'error', '-nostdin',
                '-i', info.path, '-map', '0:v:0', '-an', '-sn', '-dn', '-vf', vf,

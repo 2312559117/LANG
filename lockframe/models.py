@@ -29,6 +29,8 @@ class VideoInfo:
     mastering_display: str = ""
     content_light: str = ""
     dynamic_hdr: str = ""  # Only a verified backward-compatible base layer can be exported.
+    camera_model: str = ""
+    canon_log3: bool = False
 
 
 @dataclass
@@ -144,6 +146,8 @@ class TrackResult:
 
     @property
     def lost_frames(self) -> list[int]:
+        if "lost" not in self.states:
+            return []
         from .tracking_pause import computed_mask
         measured = computed_mask(self)
         return [self.start + i for i, state in enumerate(self.states) if state == "lost" and measured[i]]

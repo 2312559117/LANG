@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QListWidget, QListWidgetItem, 
 from PySide6.QtGui import QAction, QPixmap, QActionGroup
 
 from . import resource_policy as policy
-from .sequence import Clip, import_many, save_sequence, read_sequence, restore_sequence
+from .sequence import Clip, import_many, save_sequence, load_sequence_file
 from .media import cache_root
 from .workers import QueueJob
 from .workspace_ui import ClipList
@@ -23,6 +23,10 @@ class SequenceMixin:
         self.active_clip_id = None
         self.sequence_path = None
         self._switching_clip = False
+        self._library_active_id = None
+        self._library_rows = ()
+        from .media import PreviewFrameCache
+        self._preview_frames = PreviewFrameCache()
         self._clip_preview_target = None
         self._sequence_changed = False
         from .thumbnail_queue import ThumbnailQueue
@@ -246,6 +250,8 @@ class SequenceMixin:
         selected = self._selected_clip_ids() if selected is None else selected
         if hasattr(self, "reference_sidebar") and not getattr(self, '_three_column_workspace', False):
             self.clip_list.setFixedHeight(68 * max(1, min(3, len(self.clips))) + 4)
+        self._library_active_id = self.active_clip_id
+        self._library_rows = tuple((clip.id, id(clip)) for clip in self.clips)
         existing = [self.clip_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.clip_list.count())]
         if existing == [clip.id for clip in self.clips]:
             # Updating metadata in place preserves the current item, scroll and
@@ -267,7 +273,8 @@ class SequenceMixin:
                 if any(old.get(field)!=data.get(field) for field in ('name','color','color_detail','state','width','height','duration','order','active','thumbnail_key','thumbnail_state','thumbnail_error')):
                     item.setData(Qt.ItemDataRole.UserRole+1,data)
                     item.setToolTip(clip.info.path + '\n' + clip_color(clip.info)+'\n'+state+('\n预览图：'+data['thumbnail_error'] if data['thumbnail_error'] else ''))
-                item.setSelected(clip.id in selected)
+                if item.isSelected() != (clip.id in selected):
+                    item.setSelected(clip.id in selected)
             del blocker
             self._thumbnail_list_refreshing = False
             self._thumbnails.sync(self.clips)
@@ -288,19 +295,20 @@ class SequenceMixin:
         self.clip_list.clear()
         for index, clip in enumerate(self.clips, 1):
             prefix = "当前 · " if clip.id == self.active_clip_id else ""
-            item = QListWidgetItem(f"{prefix}{index:02d}  {Path(clip.info.path).name}\n{clip.summary}")
+            state = clip.summary
+            item = QListWidgetItem(f"{prefix}{index:02d}  {Path(clip.info.path).name}\n{state}")
             item.setData(Qt.ItemDataRole.UserRole, clip.id)
             key = self._thumbnails.key(clip)
             old = previous.get(clip.id, {})
             keep = old.get("thumbnail_key") == key
-            data = {"color_detail": color_detail(clip.info), "color": badge(clip.info), "name": Path(clip.info.path).name, "state": clip.summary,
+            data = {"color_detail": color_detail(clip.info), "color": badge(clip.info), "name": Path(clip.info.path).name, "state": state,
                     'width':clip.info.width, 'height':clip.info.height, 'duration':clip.info.duration,
                     "order": index, "active": clip.id == self.active_clip_id,
                     "thumbnail_key": key, "thumbnail": old.get("thumbnail") if keep else None,
                     "thumbnail_state": old.get("thumbnail_state", "loading") if keep else "loading",
                     "thumbnail_error": old.get("thumbnail_error", "") if keep else ""}
             item.setData(Qt.ItemDataRole.UserRole + 1, data)
-            item.setToolTip(clip.info.path + '\n' + clip_color(clip.info) + "\n" + clip.summary + ("\n预览图："+data["thumbnail_error"] if data["thumbnail_error"] else ""))
+            item.setToolTip(clip.info.path + '\n' + clip_color(clip.info) + "\n" + state + ("\n预览图："+data["thumbnail_error"] if data["thumbnail_error"] else ""))
             self.clip_list.addItem(item)
             self._thumbnail_items[clip.id] = item
             item.setSelected(clip.id in selected)
@@ -341,18 +349,38 @@ class SequenceMixin:
             return
         state = clip.summary
         prefix = '当前 · ' if clip_id == self.active_clip_id else ''
-        item.setText(f'{prefix}{index:02d}  {Path(clip.info.path).name}\n{state}')
         data = dict(item.data(Qt.ItemDataRole.UserRole + 1) or {})
-        data.update(state=state, active=clip_id == self.active_clip_id, order=index)
-        item.setData(Qt.ItemDataRole.UserRole + 1, data)
-        item.setToolTip(clip.info.path + '\n' + clip_color(clip.info) + '\n' + state +
-                        ('\n预览图：' + data['thumbnail_error'] if data.get('thumbnail_error') else ''))
+        if data.get("thumbnail_key") != self._thumbnails.key(clip):
+            # A trim, proxy replacement or newly prepared clip needs a new thumbnail.
+            self._refresh_sequence()
+            return
+        if (data.get("state"), data.get("active"), data.get("order")) != (state, clip_id == self.active_clip_id, index):
+            item.setText(f'{prefix}{index:02d}  {Path(clip.info.path).name}\n{state}')
+            data.update(state=state, active=clip_id == self.active_clip_id, order=index)
+            item.setData(Qt.ItemDataRole.UserRole + 1, data)
+            item.setToolTip(clip.info.path + '\n' + clip_color(clip.info) + '\n' + state +
+                            ('\n预览图：' + data['thumbnail_error'] if data.get('thumbnail_error') else ''))
         mode = getattr(self, '_ad_filter_mode', 'all')
         from .ad_workspace import _clip_matches_filter
         hidden = not _clip_matches_filter(self,clip,mode)
         if hidden and item.isSelected():item.setSelected(False)
-        item.setHidden(hidden)
-        self._update_asset_count()
+        if item.isHidden() != hidden:
+            item.setHidden(hidden)
+            self._update_asset_count()
+
+    def _sync_active_rows(self):
+        # Structural edits, selection commands and batch completion explicitly
+        # refresh the list. Ordinary UI edits only affect the incoming/outgoing rows.
+        if (self.clip_list.count() != len(self.clips) or
+                self._library_rows != tuple((clip.id, id(clip)) for clip in self.clips)):
+            self._refresh_sequence()
+            return
+        previous = self._library_active_id
+        self._library_active_id = self.active_clip_id
+        if previous and previous != self.active_clip_id:
+            self._refresh_clip_row(previous)
+        if self.active_clip_id:
+            self._refresh_clip_row(self.active_clip_id)
 
     def _thumbnail_ready(self, clip_id, key, jpeg, error):
         clip = self._clip(clip_id)
@@ -390,7 +418,7 @@ class SequenceMixin:
         self.save_button.setText("保存序列" if len(self.clips) > 1 or self.sequence_path else "保存工程")
         if idle:
             self._stash_clip()
-            self._refresh_sequence()
+            self._sync_active_rows()
 
     def _open_selected_clip(self):
         selected = self._selected_clip_ids()
@@ -601,6 +629,7 @@ class SequenceMixin:
             self._original_preview.clear()
             if self.reader:
                 self.reader.close()
+            self._preview_frames.clear()
             self.reader = self.info = self.frame = self.track = self.plan = self.precision_info = None
             self._retrack_previous = None
             self._display_info = None
@@ -834,7 +863,11 @@ class SequenceMixin:
         if not path.lower().endswith(".locksequence"):
             path += ".locksequence"
         try:
-            save_sequence(path, self.clips)
+            # A stopped autosave worker has already encoded most tracks. Never
+            # touch its single-writer cache while it owns a live background job.
+            autosave = getattr(self, '_autosave', None)
+            encoder = autosave.idle_encoder() if autosave is not None else None
+            save_sequence(path, self.clips, encode_track=encoder)
             self.sequence_path, self._sequence_changed = path, False
             for clip in self.clips:
                 clip.dirty = False
@@ -863,14 +896,13 @@ class SequenceMixin:
         if not path or not self._confirm_discard():
             return
         try:
-            clips = read_sequence(path)
             self._pending_sequence_path = None if recovery else path
-            self._job(restore_sequence, (clips,), self._sequence_restored, "正在恢复素材序列…", keep_partial=True)
+            self._job(load_sequence_file, (path,), self._sequence_restored, "正在恢复素材序列…")
         except Exception as error:
             self._error(str(error))
 
     def _sequence_restored(self, clips):
-        if not clips:
+        if not clips or (self.worker and self.worker.cancel_event.is_set()):
             return
         first_readable = next((clip for clip in clips if not clip.status.startswith("读取失败")), None)
         if first_readable is None:

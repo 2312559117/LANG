@@ -1,6 +1,7 @@
 """Access-pattern-aware native frames without changing the existing CFR clock."""
 from collections import OrderedDict
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from pathlib import Path
 import subprocess
@@ -28,6 +29,8 @@ class StreamingFrameStore:
         vf=(f'fps={fps_text(info.fps)},trim=start_frame={track.start+first}:end_frame={track.start+self.last_requested+1},'
             f'setpts=PTS-STARTPTS,scale={self.width}:{self.height}:flags=bicubic{range_option},setsar=1')
         self.process=None;self.guard=None
+        self._reader = self._pending = None
+        self.prefetch_bytes = 0
         try:
             check_cancel(cancel)
             self.process=open_raw_process([find_tool('ffmpeg'),'-v','error','-nostdin','-i',info.path,
@@ -39,15 +42,23 @@ class StreamingFrameStore:
             self.close();raise
 
     def read(self,index):
+        return self.read_view(index).copy()
+
+    def read_view(self,index):
+        """Read-only bytes from the pipe. References survive eviction, close and rewind."""
         check_cancel(self.cancel)
         if type(index) is not int or not 0<=index<self.count:raise IndexError('源帧索引超出处理范围')
-        if index in self.frames:return self.frames[index].copy()
+        if index in self.frames:return self.frames[index]
         if index<self.last:raise ValueError('顺序解码窗口无法读取已释放源帧')
         began=time.perf_counter()
         try:
             while self.last<index:
                 check_cancel(self.cancel)
-                raw=self.process.stdout.read(self.frame_bytes)
+                if self._pending is not None:
+                    raw = self._pending.result()
+                    self._pending = None
+                else:
+                    raw = self.process.stdout.read(self.frame_bytes)
                 check_cancel(self.cancel)
                 if len(raw)!=self.frame_bytes:
                     self.log.flush()
@@ -58,13 +69,23 @@ class StreamingFrameStore:
                     self.frames[self.last]=YuvFrame.from_bytes(raw,self.width,self.height,self.format)
                     while len(self.frames)>2:self.frames.popitem(last=False)
                     self.peak_cache_bytes=max(self.peak_cache_bytes,sum(f.nbytes for f in self.frames.values()))
-            return self.frames[index].copy()
+            # At most one additional raw read. The worker owns only stdout,
+            # never the frame window. Large frames retain synchronous decoding.
+            if index < self.last_requested and self.frame_bytes <= 32 * 1024**2:
+                if self._reader is None:
+                    self._reader = ThreadPoolExecutor(1, thread_name_prefix='native-read')
+                self._pending = self._reader.submit(self.process.stdout.read, self.frame_bytes)
+                self.prefetch_bytes = self.frame_bytes
+            return self.frames[index]
         finally:self.decode_seconds+=time.perf_counter()-began
 
     def close(self):
         if self.process is not None:
             if self.process.poll() is None:self.process.kill()
             self.process.wait()
+            if self._reader is not None:
+                self._reader.shutdown(wait=True)
+                self._reader = self._pending = None
             if self.process.stdout:self.process.stdout.close()
         if self.guard is not None:self.guard.__exit__(None,None,None);self.guard=None
         if not self.log.closed:self.log.close()

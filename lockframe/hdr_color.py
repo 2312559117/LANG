@@ -45,6 +45,12 @@ def compatible_layer(video):
 
 
 def transfer_name(info):
+    if getattr(info, 'canon_log3', False) and not info.hdr:
+        return 'Canon Log 3'
+    if not info.hdr and info.color_transfer in MISSING:
+        from .camera import high_422
+        if high_422(info):
+            return '曲线未标注'
     return {PQ:'HDR10', HLG:'HLG'}.get(info.color_transfer, 'HDR' if info.hdr else 'SDR')
 
 
@@ -54,6 +60,8 @@ def clip_color(info):
     kind = transfer_name(info)
     if info.dynamic_hdr:
         kind = f'{info.dynamic_hdr} / {kind}'
+    if getattr(info, 'camera_model', '') == 'Canon EOS R8':
+        kind = f'EOS R8 · {kind}'
     return f'{kind} · {color_detail(info)}' + (' · 色域未标注' if info.color_primaries in MISSING else '')
 
 
@@ -62,6 +70,10 @@ def badge(info):
         return ''
     if info.dynamic_hdr.startswith('Dolby'):
         return 'DV ' + info.dynamic_hdr.split()[-1]
+    if getattr(info, 'canon_log3', False) and not info.hdr:
+        return 'C-Log 3'
+    if getattr(info, 'camera_model', '') == 'Canon EOS R8' and not info.hdr:
+        return 'EOS R8'
     return info.dynamic_hdr or transfer_name(info)
 
 
@@ -69,18 +81,34 @@ def color_detail(info):
     if not hasattr(info, 'bit_depth'):
         return ''
     gamut = {'bt2020':'BT.2020','bt709':'BT.709'}.get(info.color_primaries, info.color_primaries)
-    return f'{info.bit_depth} 位' + (f' · {gamut}' if gamut not in MISSING else '')
+    from .camera import high_422
+    sampling = ' 4:2:2' if high_422(info) else ''
+    return f'{info.bit_depth} 位{sampling}' + (f' · {gamut}' if gamut not in MISSING else '')
 
 
 def output_label(info, mode):
     kind = {'hdr10':'HDR10', 'hlg':'HLG', 'sdr':'SDR'}.get(mode, transfer_name(info))
     depth = info.bit_depth if mode == 'source' else 8 if mode == 'sdr' else 10
     codec = 'HEVC' if depth > 8 else 'H.264'
-    return f'MP4 / {codec} {depth} 位 · {kind}'
+    from .camera import high_422
+    sampling = ' 4:2:2' if mode == 'source' and high_422(info) else ''
+    return f'MP4 / {codec} {depth} 位{sampling} · {kind}'
+
+
+def camera_hint(info, mode):
+    from .camera import analysis_profile, high_422
+    if mode == 'source' and high_422(info):
+        if analysis_profile(info) in ('flat-422-v1', 'log-contrast-v1'):
+            return '仅跟踪增强对比度。成片保留 4:2:2，使用 CPU 编码。Log 素材可在后期调色。'
+        return '保留 4:2:2 采样，使用 CPU 编码。'
+    return ''
 
 
 def compatibility_note(info, mode):
     if not info.dynamic_hdr:
+        from .camera import analysis_profile
+        if mode != 'source' and analysis_profile(info) in ('flat-422-v1', 'log-contrast-v1'):
+            return '此转换不含 Canon Log 3 还原。若拍摄时开启了 Log，建议选跟随原片，导出后再调色。'
         return ''
     return (f'{info.dynamic_hdr} 使用 {transfer_name(info)} 兼容层，输出为 '
             f'{output_label(info, mode)}，不会保留动态元数据。')

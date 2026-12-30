@@ -194,6 +194,11 @@ def encode_track_result(track, total_frames):
 
 def encode_sequence(clips, encode_track=None):
     """Encode v1 in clip order, without copying decoders, resume state or old tracks."""
+    return b''.join(sequence_parts(clips, encode_track))
+
+
+def sequence_parts(clips, encode_track=None):
+    """Assemble references to encoded records without a second full-sized allocation."""
     from .section_workflow import section_configuration
     if not 1 <= len(clips) <= 500:
         raise ValueError("一个素材序列应包含 1–500 条素材")
@@ -217,18 +222,22 @@ def encode_sequence(clips, encode_track=None):
             raise ValueError("序列结果超过 100 MB，请分成多个序列保存")
         parts.extend(record)
     parts.append(b']}')
-    return b''.join(parts)
+    return parts
 
 
-def save_sequence(path, clips):
+def save_sequence(path, clips, *, encode_track=None):
     target = Path(path)
     protected = {Path(value).resolve() for clip in clips for value in (clip.info.path, clip.info.proxy) if value}
     if target.resolve() in protected:
         raise ValueError("序列文件不能覆盖原视频或分析预览")
-    content = encode_sequence(clips)
+    parts = sequence_parts(clips, encode_track)
     temporary = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
+    stream = temporary.open("xb")
     try:
-        temporary.write_bytes(content)
+        with stream:
+            for part in parts:
+                if stream.write(part) != len(part):
+                    raise OSError("素材序列写入不完整，原文件已保留")
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
@@ -283,6 +292,18 @@ def read_sequence(path):
         from .review_records import clean_marks
         clip.review_marks=clean_marks(raw.get('review_marks',{}))
     return clips
+
+
+def load_sequence_file(path, cancel, progress=None):
+    """Validate and restore off the UI thread. A cancelled open must not replace the workspace."""
+    check_cancel(cancel)
+    if progress:
+        progress(0., "正在读取素材序列与跟踪记录…")
+    clips = read_sequence(path)
+    check_cancel(cancel)
+    restored = restore_sequence(clips, cancel, progress)
+    check_cancel(cancel)
+    return restored
 
 
 def restore_sequence(clips, cancel, progress=None):
@@ -496,7 +517,8 @@ def clip_thumbnail(clip, width=160, height=90):
         raise ValueError("缩略图尺寸应在 1–1024 像素之间")
     if not 0 <= clip.start <= clip.end < clip.info.frames:
         raise ValueError("素材片段范围无效")
-    if clip.info.hdr and not clip.info.proxy:
+    from .camera import high_422
+    if (clip.info.hdr or high_422(clip.info)) and not clip.info.proxy:
         # Before proxy preparation decode a single tone-mapped still, never raw HDR as BGR8.
         from .media import preview_tonemap_filter, find_tool
         from .retime_frames import run_process

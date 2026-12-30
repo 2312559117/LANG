@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -18,6 +19,7 @@ import cv2
 
 from .models import VideoInfo, file_fingerprint
 from .logging import get_logger
+from .camera import camera_metadata, high_422
 
 
 log = get_logger("media")
@@ -117,6 +119,7 @@ def probe(path: str, cancel: threading.Event | None = None) -> VideoInfo:
         raise ValueError("视频尺寸或时长无效")
     from .hdr_color import compatible_layer
     video = compatible_layer(video)
+    camera = camera_metadata(path, data.get("format", {}), video)
     hdr = video.get("color_transfer") in {"smpte2084", "arib-std-b67"}
     if hdr:
         # HEVC frequently stores mastering/CLL in frame SEI, absent from the
@@ -127,7 +130,7 @@ def probe(path: str, cancel: threading.Event | None = None) -> VideoInfo:
     return VideoInfo(str(Path(path).resolve()), width, height, fps, duration,
                      any(s.get("codec_type") == "audio" for s in streams),
                      fingerprint=file_fingerprint(path), hdr=hdr,
-                     dynamic_hdr=video.get('dynamic_hdr', ''), **native_metadata(video))
+                     dynamic_hdr=video.get('dynamic_hdr', ''), **camera, **native_metadata(video))
 
 
 def first_frame_side_data(path, cancel=None):
@@ -161,12 +164,12 @@ def native_metadata(video):
     """Retain explicitly reported color facts; never invent HDR mastering data."""
     import re
     pixel_format = video.get('pix_fmt') or 'yuv420p'
-    match = re.search(r'(?:p|p0)(10|12|14|16)(?:le|be)$', pixel_format)
+    match = re.search(r'(?:p|p[024])(10|12|14|16)(?:le|be)$', pixel_format)
     try:
         depth = int(video.get('bits_per_raw_sample') or (match.group(1) if match else 8))
     except (TypeError, ValueError):
         depth = 8
-    if depth not in (8, 10, 12, 14, 16):
+    if depth not in (8, 10, 12, 14, 16) or (match and depth == 8):
         depth = int(match.group(1)) if match else 8
     result = dict(pixel_format=pixel_format, bit_depth=depth,
                   color_primaries=video.get('color_primaries', 'unknown'),
@@ -189,9 +192,17 @@ def native_metadata(video):
     return result
 
 
-def preview_tonemap_filter(info, *, opencv_proxy=False):
+def preview_tonemap_filter(info, *, opencv_proxy=False, proxy_size=None):
     # Tracking/display proxies are SDR; original native planes remain on disk.
     if not info.hdr:
+        if high_422(info) and opencv_proxy:
+            # Do not apply a display LUT to Log. Normalize full-range 10-bit
+            # samples for the limited-range OpenCV proxy only.
+            full = 'full' if info.color_range == 'pc' else 'limited'
+            matrix = {'bt709': 'bt709', 'bt2020nc': 'bt2020'}.get(info.color_space)
+            convert = f':in_color_matrix={matrix}:out_color_matrix=bt601' if matrix else ''
+            size = f'{proxy_size[0]}:{proxy_size[1]}:' if proxy_size else ''
+            return f'scale={size}in_range={full}:out_range=limited{convert},format=yuv420p,'
         return ''
     if (info.color_transfer not in ('smpte2084','arib-std-b67') or
             info.color_primaries in ('unknown','','unspecified') or
@@ -202,7 +213,12 @@ def preview_tonemap_filter(info, *, opencv_proxy=False):
     # FFmpeg full-resolution display does not shift the visible colours.
     matrix='bt470bg' if opencv_proxy else 'bt709'
     from .hdr_color import linear_input
-    return (linear_input(info) + ','
+    # Downscale high-resolution camera proxies before expensive float conversion.
+    # Native export and full-resolution inspection still use original pixels.
+    prefix = ''
+    if high_422(info) and proxy_size and proxy_size != (info.width, info.height):
+        prefix = f'zscale=w={proxy_size[0]}:h={proxy_size[1]},'
+    return (prefix + linear_input(info) + ','
             f'tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m={matrix}:r=tv,format=yuv420p,')
 
 
@@ -310,6 +326,47 @@ def run_ffmpeg(args: list[str], cancel: threading.Event, duration: float = 0,
             progress(1.0)
 
 
+# Session-only. Raw probe() always bypasses this cache for export verification.
+_probe_lock = threading.Lock()
+_probe_cache = OrderedDict()
+_proxy_counts = OrderedDict()
+_probe_limit = 512
+
+
+def _file_stamp(path):
+    """Include file identity as well as timestamp so replacements invalidate an entry."""
+    st = os.stat(path)
+    return (os.path.abspath(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _import_metadata(path, cancel):
+    check_cancel(cancel)
+    try:
+        before = _file_stamp(path)
+    except OSError:
+        return probe(path, cancel)
+    with _probe_lock:
+        cached = _probe_cache.get(before)
+        if cached is not None:
+            _probe_cache.move_to_end(before)
+            check_cancel(cancel)
+            return replace(cached)
+    started = time.perf_counter()
+    info = probe(path, cancel)
+    check_cancel(cancel)
+    if before != _file_stamp(path) or info.fingerprint != f"{before[3]}:{before[4]}":
+        raise ValueError("原视频在读取信息时发生变化，请重新导入")
+    # Caller sets estimated or exact CFR counts on its own copy.
+    with _probe_lock:
+        _probe_cache[before] = replace(info)
+        if len(_probe_cache) > _probe_limit:
+            _probe_cache.popitem(last=False)
+    elapsed = time.perf_counter() - started
+    if elapsed > .25:
+        log.info("素材信息读取较慢 文件=%s 耗时=%.1fms HDR=%s", Path(path).name, elapsed * 1000, info.hdr)
+    return info
+
+
 def inspect_video(path: str, cancel: threading.Event, progress=None) -> VideoInfo:
     """Register metadata without transcoding every unopened clip in a batch.
 
@@ -318,7 +375,7 @@ def inspect_video(path: str, cancel: threading.Event, progress=None) -> VideoInf
     """
     check_cancel(cancel)
     if progress: progress(0.)
-    info = probe(path, cancel)
+    info = _import_metadata(path, cancel)
     info.frames = max(2, round(info.duration * info.fps))
     check_cancel(cancel)
     if progress: progress(1.)
@@ -327,23 +384,70 @@ def inspect_video(path: str, cancel: threading.Event, progress=None) -> VideoInf
     return info
 
 
+def _proxy_count(path, width, height, cancel):
+    """Inspect a proxy once per file incarnation, never trust the filename alone."""
+    check_cancel(cancel)
+    try:
+        stamp = _file_stamp(path)
+    except FileNotFoundError:
+        return 0
+    key = stamp, width, height
+    with _probe_lock:
+        if key in _proxy_counts:
+            _proxy_counts.move_to_end(key)
+            return _proxy_counts[key]
+    capture = cv2.VideoCapture(str(path))
+    try:
+        if not capture.isOpened():
+            return 0
+        count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        if count < 2 or (int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                         int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))) != (width, height):
+            return 0
+        # A truncated faststart file may still have a complete index.
+        for index in (0, count - 1):
+            check_cancel(cancel)
+            if index:
+                capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+            if not capture.read()[0]:
+                return 0
+    except (cv2.error, OverflowError, ValueError):
+        return 0
+    finally:
+        capture.release()
+    check_cancel(cancel)
+    if stamp != _file_stamp(path):
+        raise ValueError("预览文件已变更，请重新打开素材")
+    with _probe_lock:
+        _proxy_counts[key] = count
+        if len(_proxy_counts) > _probe_limit:
+            _proxy_counts.popitem(last=False)
+    return count
+
+
 def import_video(path: str, cancel: threading.Event, progress=None, *, low_priority=False) -> VideoInfo:
     check_cancel(cancel)
     if progress:progress(0.)
-    info = probe(path, cancel)
+    started = time.perf_counter()
+    info = _import_metadata(path, cancel)
     check_cancel(cancel)
-    digest = hashlib.sha256((info.path + info.fingerprint + ("proxy-hdr-v5" if info.hdr else "proxy-v2")).encode()).hexdigest()[:24]
+    version = "proxy-camera422-v1" if high_422(info) else ("proxy-hdr-v5" if info.hdr else "proxy-v2")
+    digest = hashlib.sha256((info.path + info.fingerprint + version).encode()).hexdigest()[:24]
     proxy = cache_root() / (digest + ".mp4")
-    if not proxy.is_file():
+    scale = min(1.0, 1280 / max(info.width, info.height))
+    width = max(2, round(info.width * scale / 2) * 2)
+    height = max(2, round(info.height * scale / 2) * 2)
+    count = _proxy_count(proxy, width, height, cancel)
+    cached_proxy = bool(count)
+    if not cached_proxy:
+        if proxy.is_file():
+            log.warning("分析预览损坏或不匹配，正在重新生成 %s", Path(info.path).name)
         partial = proxy.with_name(f"{proxy.stem}.{uuid.uuid4().hex}.partial.mp4")
         try:
             # Intra-only proxy permits accurate, responsive backward tracking and seeking.
-            scale = min(1.0, 1280 / max(info.width, info.height))
-            width = max(2, round(info.width * scale / 2) * 2)
-            height = max(2, round(info.height * scale / 2) * 2)
             run_ffmpeg([
                 "-i", info.path, "-map", "0:v:0", "-an", "-sn", "-dn",
-                "-vf", preview_tonemap_filter(info,opencv_proxy=True) + f"fps={info.fps:.10f},scale={width}:{height},setsar=1",
+                "-vf", preview_tonemap_filter(info,opencv_proxy=True,proxy_size=(width,height)) + f"fps={info.fps:.10f},scale={width}:{height},setsar=1",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-g", "1",
                 "-pix_fmt", "yuv420p", "-map_metadata", "-1", "-movflags", "+faststart",
                 str(partial),
@@ -353,32 +457,36 @@ def import_video(path: str, cancel: threading.Event, progress=None, *, low_prior
             check_cancel(cancel)
             if file_fingerprint(info.path) != info.fingerprint:
                 raise ValueError("原视频在导入时发生变化，请重新导入")
+            count = _proxy_count(partial, width, height, cancel)
+            if not count:
+                raise ValueError("分析预览不完整，请确认视频可读且至少有两帧")
+            check_cancel(cancel)
+            old_stamp = _file_stamp(partial)
             try:
                 partial.replace(proxy)
             except PermissionError:
-                if not proxy.is_file():raise
+                # A concurrent importer may already have produced a usable proxy.
+                count = _proxy_count(proxy, width, height, cancel)
+                if not count:
+                    raise
+            else:
+                stamp = _file_stamp(proxy)
+                with _probe_lock:
+                    if _proxy_counts.pop((old_stamp, width, height), None) and old_stamp[1:5] == stamp[1:5]:
+                        _proxy_counts[stamp, width, height] = count
         finally:
             partial.unlink(missing_ok=True)
-    capture = cv2.VideoCapture(str(proxy))
-    try:
-        if not capture.isOpened():
-            proxy.unlink(missing_ok=True)
-            raise ValueError("分析预览生成失败，请重新导入")
-        info.frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-        if info.frames < 2:
-            raise ValueError("视频至少需要两帧画面")
-        info.duration = info.frames / info.fps
-        info.proxy = str(proxy)
-    finally:
-        capture.release()
+    info.frames = count
+    info.duration = info.frames / info.fps
+    info.proxy = str(proxy)
     check_cancel(cancel)
     if file_fingerprint(info.path) != info.fingerprint:
         raise ValueError("原视频在导入时发生变化，请重新导入")
     if progress:progress(1.)
     check_cancel(cancel)
-    log.info("导入视频 %s 尺寸=%dx%d 帧率=%.3f 帧数=%d 音轨=%s",
+    log.info("导入视频 %s 尺寸=%dx%d 帧率=%.3f 帧数=%d 音轨=%s 代理复用=%s 耗时=%.1fms",
              Path(info.path).name, info.width, info.height, info.fps, info.frames,
-             info.has_audio)
+             info.has_audio, cached_proxy, (time.perf_counter() - started)*1000)
     return info
 
 
@@ -398,7 +506,7 @@ def prepare_precision_video(info: VideoInfo, cancel: threading.Event, progress=N
     # Round down to even dimensions: never invent detail by upscaling odd sources.
     width = max(2, int(info.width * scale) // 2 * 2)
     height = max(2, int(info.height * scale) // 2 * 2)
-    key = f"{info.path}{info.fingerprint}precision-{'hdr-v4' if info.hdr else 'v1'}:{info.fps:.10f}:{info.frames}:{width}x{height}"
+    key = f"{info.path}{info.fingerprint}precision-{'camera422-v1' if high_422(info) else 'hdr-v4' if info.hdr else 'v1'}:{info.fps:.10f}:{info.frames}:{width}x{height}"
     digest = hashlib.sha256(key.encode()).hexdigest()[:24]
     proxy = cache_root() / ("precision-" + digest + ".mp4")
 
@@ -443,7 +551,7 @@ def prepare_precision_video(info: VideoInfo, cancel: threading.Event, progress=N
     try:
         run_ffmpeg([
             "-i", info.path, "-map", "0:v:0", "-an", "-sn", "-dn",
-            "-vf", preview_tonemap_filter(info,opencv_proxy=True) + f"fps={info.fps:.10f},scale={width}:{height},setsar=1",
+            "-vf", preview_tonemap_filter(info,opencv_proxy=True,proxy_size=(width,height)) + f"fps={info.fps:.10f},scale={width}:{height},setsar=1",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-g", "1",
             "-pix_fmt", "yuv420p", "-map_metadata", "-1", "-movflags", "+faststart",
             str(partial),
@@ -471,29 +579,83 @@ def prepare_precision_video(info: VideoInfo, cancel: threading.Event, progress=N
     return replace(info, proxy=str(proxy))
 
 
+class PreviewFrameCache:
+    """Per-window LRU of independent proxy pixels, never a decoder or tracking input."""
+    def __init__(self, budget=64 * 1024**2, limit=64):
+        self.budget, self.limit = budget, limit
+        self.frames = OrderedDict()
+        self.size = 0
+        self.hits = 0
+
+    def lookup(self, key):
+        frame = self.frames.get(key)
+        if frame is not None:
+            self.frames.move_to_end(key)
+            self.hits += 1
+        return frame
+
+    def store(self, key, frame):
+        if frame.nbytes > self.budget or not self.limit:
+            return
+        old = self.frames.pop(key, None)
+        if old is not None:
+            self.size -= old.nbytes
+        while self.size + frame.nbytes > self.budget or len(self.frames) >= self.limit:
+            self.size -= self.frames.popitem(last=False)[1].nbytes
+        self.frames[key] = frame
+        self.size += frame.nbytes
+
+    def clear(self):
+        self.frames.clear()
+        self.size = 0
+
+
 class FrameReader:
-    def __init__(self, path: str, *, interactive=False, remember=True):
+    def __init__(self, path: str, *, interactive=False, remember=True, preview_cache=None):
+        self._cache = preview_cache if interactive and remember else None
+        self._stamp = _file_stamp(path) if self._cache is not None else None
+        self._path, self._interactive, self._remember = path, interactive, remember
+        self.next_frame = 0
+        self._last_frame = None
+        self.capture = None
+        self._closed = False
+        self._playing = False
+        # On a recent clip switch the required image may already be in memory.
+        # Defer opening only for interactive readers with a matching file.
+        if self._cache is None or not any(key[0] == self._stamp for key in self._cache.frames):
+            self._open()
+
+    def _open(self):
+        path = self._path
         # All-intra proxies don't need a full CPU-sized decode queue for one
         # seek. Keep the default backend for originals and analysis readers.
-        self.capture = None
-        if interactive and hasattr(cv2, "CAP_PROP_N_THREADS"):
+        if self._interactive and hasattr(cv2, "CAP_PROP_N_THREADS"):
             try:
                 self.capture = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 2])
             except cv2.error:
                 pass
         if self.capture is None or not self.capture.isOpened():
             self.capture = cv2.VideoCapture(path)
-        # Sequential analysis may already keep a gray cache. Avoid a second
-        # full BGR frame on that path, preserving repeat seeks for other readers.
-        self._remember = remember
-        self.next_frame = 0
-        self._last_frame = None
         if not self.capture.isOpened():
+            self.capture.release()
+            self.capture = None
             raise ValueError("无法打开预览视频")
 
     def read(self, index: int):
+        if self._closed:
+            raise ValueError("预览视频已关闭")
+        if self.capture is None and self._stamp != _file_stamp(self._path):
+            raise ValueError("预览文件已变更，请重新打开素材")
         if index == self.next_frame - 1 and self._last_frame is not None:
             return self._last_frame.copy()
+        if self._cache is not None:
+            cached = self._cache.lookup((self._stamp, index))
+            if cached is not None:
+                # Keep next_frame and _last_frame tied to the decoder cursor,
+                # not to the preview the user most recently requested.
+                return cached.copy()
+        if self.capture is None:
+            self._open()
         # Playback may skip a few source frames to keep the source clock. A
         # short forward grab avoids re-seeking and re-decoding the previous GOP.
         if self.next_frame < index <= self.next_frame + 8:
@@ -501,6 +663,7 @@ class FrameReader:
                 if not self.capture.grab():
                     raise ValueError(f"无法解码第 {self.next_frame + 1} 帧")
                 self.next_frame += 1
+                self._last_frame = None
         if index != self.next_frame:
             self.capture.set(cv2.CAP_PROP_POS_FRAMES, index)
         success, frame = self.capture.read()
@@ -509,8 +672,20 @@ class FrameReader:
             raise ValueError(f"无法解码第 {index + 1} 帧")
         self.next_frame = index + 1
         self._last_frame = frame.copy() if self._remember else None
+        if self._cache is not None and not self._playing:
+            self._cache.store((self._stamp, index), self._last_frame)
         return frame
 
+    def set_playback(self, playing, index):
+        # Continuous playback would evict the parked frames of all other
+        # clips within a fraction of a second. Retain only the stopped frame.
+        if (self._playing and not playing and self._cache is not None
+                and self._last_frame is not None and self.next_frame == index + 1):
+            self._cache.store((self._stamp, index), self._last_frame)
+        self._playing = playing
+
     def close(self):
+        self._closed = True
         self._last_frame = None
-        self.capture.release()
+        if self.capture is not None:
+            self.capture.release()

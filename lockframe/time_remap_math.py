@@ -24,9 +24,10 @@ def cubic_second_derivative(a,b,c,d,t):
 
 def basic_speed(basic,position):
     basic=normalize_basic(basic)
-    positions=[0.,*basic['boundaries'],1.]
-    speeds=basic['speeds']
-    position=_number(position,'源位置')
+    return _sample_speed([0.,*basic['boundaries'],1.],basic['speeds'],_number(position,'源位置'))
+
+
+def _sample_speed(positions,speeds,position):
     position=max(0.,min(1.,position))
     index=1
     while index<len(positions)-1 and position>positions[index]:
@@ -44,12 +45,15 @@ def basic_time_points(basic):
     """Product mapping: keep the integrated physical output duration."""
     basic=normalize_basic(basic)
     points=[dict(POINT_DEFAULTS,position=0.,source=0.)]
+    # Normalize the same curve once instead of rebuilding it for every sample.
+    positions=[0.,*basic['boundaries'],1.]
+    speeds=basic['speeds']
     accumulated=0.
     for index in range(1,9):
         left,right=(index-1)/8.,index/8.
-        previous=basic_speed(basic,left)
+        previous=_sample_speed(positions,speeds,left)
         for sample in range(1,25):
-            current=basic_speed(basic,left+(right-left)*sample/24.)
+            current=_sample_speed(positions,speeds,left+(right-left)*sample/24.)
             accumulated+=(right-left)/24./max(.1,(previous+current)*.5)
             previous=current
         points.append(dict(POINT_DEFAULTS,position=accumulated,source=right))

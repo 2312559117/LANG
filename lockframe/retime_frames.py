@@ -116,8 +116,10 @@ def read_native_frame(info,index,cancel,*,metadata=None):
         raise IndexError('预览源帧超出范围')
     metadata=metadata or probe_native(info.path,cancel)
     fmt=parse_format(canonical_format(metadata.get('pix_fmt',getattr(info,'pixel_format','yuv420p'))))
+    full = metadata.get('color_range') == 'pc' or str(metadata.get('pix_fmt','')).startswith('yuvj')
+    ranges = ':in_range=full:out_range=full' if full else ''
     vf=(f'fps={fps_text(info.fps)},trim=start_frame={index}:end_frame={index+1},'
-        f'setpts=PTS-STARTPTS,scale={info.width}:{info.height}:flags=bicubic,setsar=1')
+        f'setpts=PTS-STARTPTS,scale={info.width}:{info.height}:flags=bicubic{ranges},setsar=1')
     count=fmt.frame_bytes(info.width,info.height)
     raw=run_process([find_tool('ffmpeg'),'-v','error','-nostdin','-i',info.path,'-map','0:v:0',
         '-an','-sn','-dn','-vf',vf,'-frames:v','1','-pix_fmt',fmt.canonical_name,'-f','rawvideo','pipe:1'],

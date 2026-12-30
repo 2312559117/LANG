@@ -4,9 +4,9 @@
 
 拍摄绕车镜头时，车标、车灯或者车身细节常常会随着镜头移动，在画面里跑来跑去。用番茄跟踪，你可以在原视频里框住想跟随的区域，让软件分析它在每一帧的位置，再调整画面的裁切和位置，尽量让这个目标保持在你想要的构图里。
 
-**[下载 Windows 版（含 EXE）](https://github.com/2312559117/LANG/releases/download/v0.7.47/TomatoTracker-0.7.47-Windows-x64.zip)**　·　[本次更新](docs/releases/v0.7.47.md)　·　[所有版本](https://github.com/2312559117/LANG/releases)
+**[下载 Windows 版（含 EXE）](https://github.com/2312559117/LANG/releases/download/v0.7.49/TomatoTracker-0.7.49-Windows-x64.zip)**　·　[本次更新](docs/releases/v0.7.49.md)　·　[所有版本](https://github.com/2312559117/LANG/releases)
 
-当前版本 **v0.7.47**，适用于 64 位 Windows。视频在本地处理，无需上传素材。
+当前版本 **v0.7.49**，适用于 64 位 Windows。视频在本地处理，无需上传素材。
 
 ## 绕车实拍对比
 
@@ -20,9 +20,9 @@
 
 ## 下载 Windows 便携版
 
-**[番茄跟踪 v0.7.47 · Windows x64 ZIP（含 EXE）](https://github.com/2312559117/LANG/releases/download/v0.7.47/TomatoTracker-0.7.47-Windows-x64.zip)** · [GitHub 发行页](https://github.com/2312559117/LANG/releases/tag/v0.7.47) · [SHA-256 校验文件](https://github.com/2312559117/LANG/releases/download/v0.7.47/SHA256SUMS.txt)
+**[番茄跟踪 v0.7.49 · Windows x64 ZIP（含 EXE）](https://github.com/2312559117/LANG/releases/download/v0.7.49/TomatoTracker-0.7.49-Windows-x64.zip)** · [GitHub 发行页](https://github.com/2312559117/LANG/releases/tag/v0.7.49) · [SHA-256 校验文件](https://github.com/2312559117/LANG/releases/download/v0.7.49/SHA256SUMS.txt)
 
-把 ZIP **完整解压到一个新文件夹**，保留里面的 `_internal` 文件夹，双击 `TomatoTracker-0.7.47.exe` 即可使用，无需单独安装 Python。页面上的「Code → Download ZIP」只提供源代码。
+把 ZIP **完整解压到一个新文件夹**，保留里面的 `_internal` 文件夹，双击 `TomatoTracker-0.7.49.exe` 即可使用，无需单独安装 Python。页面上的「Code → Download ZIP」只提供源代码。
 
 从旧版升级时，建议先用「文件 → 保存素材序列…」备份工程，保留原视频和旧版副本。关闭旧版后，在新版用「文件 → 打开素材序列…」继续。
 
@@ -31,20 +31,25 @@
 在空文件夹中打开 PowerShell，粘贴下面的命令。下载中断时，在同一个文件夹重新执行即可续传。命令只下载文件，完成后按上面的步骤解压启动。
 
 ```powershell
-curl.exe -fL --retry 3 -C - -O "https://github.com/2312559117/LANG/releases/download/v0.7.47/TomatoTracker-0.7.47-Windows-x64.zip"
+curl.exe -fL --retry 3 -C - -O "https://github.com/2312559117/LANG/releases/download/v0.7.49/TomatoTracker-0.7.49-Windows-x64.zip"
 ```
 
-## v0.7.47 更新了什么？
+## v0.7.49 更新了什么？
 
-用 iPhone 拍车时，想保留车灯和车漆里的高光，又要给普通屏幕交一份视频？现在可以**跟踪一次，分别导出 HDR 和 SDR 两份成片**。
+这次把佳能 EOS R8 的相机素材和多条素材来回切换放在一起改了。从公开版 v0.7.47 升级，也会用到 v0.7.48 的保存、时间线和导出提速。
 
-1. **先看素材角标。** 导入原始 MOV 后，素材库会标出 DV 8.4、HLG、HDR10 或 SDR 等类型。照常框选、跟踪和构图。
-2. **检查高光。** 打开「视图 → HDR 双预览」，同步查看原片和锁定画面。主编辑区沿用 SDR 代理。检查窗口在支持且已开启 Windows HDR 的屏幕上显示 HDR，否则两边都显示 SDR。
-3. **按用途导出。** 在「窗口 → 输出设置」选择「跟随原片」、HDR10、HLG 或 SDR。想保留 DV 8.4 的 HLG 兼容画面就用「跟随原片」，交给只支持普通视频的软件就选「SDR」。批量导出时每条素材可以各选一种。
+**拍完一圈车，想先把车标稳住再调色？** 直接导入相机里的 MP4，等预览就绪，在左侧原片框住车标，点「开始跟踪」。切换到下一条素材再回来，软件会尽量复用刚才停留的画面。
 
-兼容导出不保留 Dolby Vision 或 HDR10+ 动态元数据，请留好原片。DV 8.4 已做模拟素材测试，真实 iPhone 直拍长镜头仍待验证。
+| 拍摄设置 | 使用建议 |
+|---|---|
+| 普通 4K | 直接跟踪。想检查字牌有没有偏，暂停后看原片高清预览。 |
+| Canon Log 3 | 跟踪时增强分析画面的对比度。预览看起来偏灰是正常的。导出选「跟随原片」，再到剪辑软件套对应的 LUT。 |
+| HDR PQ | 在「视图 → HDR 双预览」检查高光。保留 PQ 选「跟随原片」，普通屏幕分享可选 SDR。 |
+| 机内慢动作 | 按文件记录的 29.97 或 25 fps 播放。已放慢的片段不用再降速，无声片段保持无声。 |
 
-[完整更新说明](docs/releases/v0.7.47.md) · [HDR 使用指南](documentation/hdr-v0.7.47.md) · [测试记录](VALIDATION.md) · [上一版的车标跟踪改进](docs/releases/v0.7.46.md)
+**10 位 4:2:2 选「跟随原片」时使用 CPU 编码 HEVC，耗时可能更长。** 当前已用合成样片验证格式和导出，R8 真机长镜头仍待验证。
+
+[这版的完整更新说明](docs/releases/v0.7.49.md) · [测试范围与数据](VALIDATION.md) · [iPhone HDR 使用指南](documentation/hdr-v0.7.47.md) · [车标跟踪改进](docs/releases/v0.7.46.md)
 
 ### 如何跟住镂空车标
 
@@ -175,4 +180,3 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 项目现有许可文件为 GPL-3.0-only，第三方材料及来源见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。项目已公开，**部分参考其他软件研究实现的再分发权限仍需核实**。
 
 感谢 [lockOn](https://github.com/mo3rfan/lockOn) 和 [StableFlowPro](https://github.com/liangtovi-debug/StableFlowPro) 的开源工作，以及 Python、Qt、OpenCV、NumPy 与 FFmpeg 社区。
-

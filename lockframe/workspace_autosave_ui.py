@@ -22,6 +22,9 @@ class WorkspaceAutosave(QObject):
 
     def start(self):self.enabled=True;self.timer.start()
 
+    def idle_encoder(self):
+        return self._track_cache.encode if self.worker is None else None
+
     def request(self,force=False):
         if not self.enabled or not self.host.clips or self.host.busy:return False
         if not force and self.host.timer.isActive():return False
@@ -39,8 +42,8 @@ class WorkspaceAutosave(QObject):
     def done(self,value):
         elapsed = (time.perf_counter() - self._started) * 1000
         if value["saved"] or elapsed > 250:
-            get_logger("autosave").info("工作区自动保存 写入=%s 界面快照=%.1fms 总耗时=%.1fms",
-                                        value["saved"], self._snapshot_ms, elapsed)
+            get_logger("autosave").info("工作区自动保存 写入=%s 序列写入字节=%d 界面快照=%.1fms 总耗时=%.1fms",
+                                        value["saved"], value.get("bytes_written", 0), self._snapshot_ms, elapsed)
         self.message='已自动保存 '+time.strftime('%H:%M:%S',time.localtime(value['time']));self.last_error='';self.changed.emit()
 
     def failed(self,message):

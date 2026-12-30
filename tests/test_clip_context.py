@@ -69,4 +69,5 @@ def test_context_removing_current_then_last_clears_preview_and_clip_history(wind
     context(window,0)
     assert not window.clips and window.clip_list.count()==0 and window.active_clip_id is None
     assert window.info is window.reader is window.frame is window.track is window.plan is None
+    assert not window._preview_frames.frames and window._preview_frames.size == 0
     assert not window.export_button.isEnabled() and not window.track_button.isEnabled()
